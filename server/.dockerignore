@@ -1,5 +1,9 @@
 data/
-*.db
-.env
+*.db*
+*.log
+*.exe
+.env*
 .git
 __tmp__
+msmp-server
+server

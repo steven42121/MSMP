@@ -14,11 +14,13 @@ jobs:
 
       - uses: actions/setup-go@v5
         with:
-          go-version: '1.26'
+          go-version-file: server/go.mod
+          cache-dependency-path: |
+            server/go.sum
+            agent/go.sum
 
-      - name: Build server
-        working-directory: server
-        run: go build ./...
+      - name: Build server binary
+        run: make server
 
       - name: Build agent
         working-directory: agent
@@ -39,6 +41,18 @@ jobs:
       - name: Vet agent
         working-directory: agent
         run: go vet ./...
+
+  backend-image:
+    name: Backend container build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check cluster Compose configuration
+        run: docker compose -f docker-compose.cluster.yml config --quiet
+
+      - name: Build backend image
+        run: docker compose build backend
 
   frontend:
     name: Frontend (build)

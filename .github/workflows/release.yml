@@ -12,10 +12,6 @@ jobs:
   release:
     name: Build & Release
     runs-on: ubuntu-latest
-    strategy:
-      matrix:
-        go-version: ['1.26']
-        node-version: ['20']
     steps:
       - uses: actions/checkout@v4
         with:
@@ -28,25 +24,26 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
-          go-version: ${{ matrix.go-version }}
+          go-version-file: server/go.mod
+          cache-dependency-path: |
+            server/go.sum
+            agent/go.sum
 
       - name: Set up Node
         uses: actions/setup-node@v4
         with:
-          node-version: ${{ matrix.node-version }}
+          node-version: '20'
 
       # ── Server binaries（ldflags 注入版本号）─────────────────
-      - name: Build server linux-amd64
-        working-directory: server
-        run: GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -ldflags "-s -w -X main.Version=${{ steps.version.outputs.VERSION }} -X main.BuildTime=$(date -u +%Y-%m-%dT%H:%M:%SZ) -X main.Commit=${GITHUB_SHA::8}" -o msmp-server-linux-amd64 .
-
-      - name: Build server linux-arm64
-        working-directory: server
-        run: GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -ldflags "-s -w -X main.Version=${{ steps.version.outputs.VERSION }} -X main.BuildTime=$(date -u +%Y-%m-%dT%H:%M:%SZ) -X main.Commit=${GITHUB_SHA::8}" -o msmp-server-linux-arm64 .
-
-      - name: Build server windows-amd64
-        working-directory: server
-        run: GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -ldflags "-s -w -X main.Version=${{ steps.version.outputs.VERSION }} -X main.BuildTime=$(date -u +%Y-%m-%dT%H:%M:%SZ) -X main.Commit=${GITHUB_SHA::8}" -o msmp-server-windows-amd64.exe .
+      - name: Build server binaries
+        env:
+          VERSION: ${{ steps.version.outputs.VERSION }}
+        run: |
+          export BUILD_TIME="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          export COMMIT="${GITHUB_SHA::8}"
+          GOOS=linux GOARCH=amd64 make server SERVER_OUTPUT=dist/msmp-server-linux-amd64
+          GOOS=linux GOARCH=arm64 make server SERVER_OUTPUT=dist/msmp-server-linux-arm64
+          GOOS=windows GOARCH=amd64 make server SERVER_OUTPUT=dist/msmp-server-windows-amd64.exe
 
       # ── Agent binaries ──────────────────────────────────────
       - name: Build agent linux-amd64
@@ -85,11 +82,10 @@ jobs:
           for arch in amd64 arm64; do
             pkg=msmp-server-${V}-linux-${arch}
             mkdir -p ${pkg}/frontend-dist
-            cp server/msmp-server-linux-${arch} ${pkg}/msmp-server-linux-${arch}
-            cp server/config.yaml            ${pkg}/config.yaml
-            cp docker-compose.yml            ${pkg}/
-            cp scripts/install.sh            ${pkg}/install.sh
-            cp -r frontend/dist/.            ${pkg}/frontend-dist/
+            cp dist/msmp-server-linux-${arch} ${pkg}/msmp-server-linux-${arch}
+            cp server/config.yaml             ${pkg}/config.yaml
+            cp scripts/install.sh             ${pkg}/install.sh
+            cp -r frontend/dist/.             ${pkg}/frontend-dist/
             chmod +x ${pkg}/install.sh
             tar -czf ${pkg}.tar.gz ${pkg}
           done
@@ -99,7 +95,7 @@ jobs:
           V=${{ steps.version.outputs.VERSION }}
           pkg=msmp-server-${V}-windows-amd64
           mkdir -p ${pkg}/frontend-dist
-          cp server/msmp-server-windows-amd64.exe ${pkg}/
+          cp dist/msmp-server-windows-amd64.exe   ${pkg}/
           cp server/config.yaml                   ${pkg}/config.yaml
           cp -r frontend/dist/.                   ${pkg}/frontend-dist/
           zip -qr ${pkg}.zip ${pkg}

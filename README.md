@@ -151,16 +151,28 @@ python3 -c "import os,base64;print(base64.b64encode(os.urandom(32)).decode())"
 
 ## 构建
 
+从仓库根目录执行。后端需要 Go 1.26.1 或更高版本，默认产物为 `dist/msmp-server`。
+
 ```bash
-# 后端
-cd server && go build -o msmp-server .
+# 本机后端二进制
+make server
+
+# 后端交叉编译示例（Linux ARM64）
+GOOS=linux GOARCH=arm64 make server SERVER_OUTPUT=dist/msmp-server-linux-arm64
+
+# 构建 Compose 使用的后端镜像
+docker compose build backend
 
 # 前端（产物在 frontend/dist/）
-cd frontend && npm run build
+make frontend
 
 # Agent 全平台
 make agent
 ```
+
+可用 `make server VERSION=v0.1.5` 指定产物版本，或用 `GO=/path/to/go` 指定 Go 可执行文件。镜像也支持直接构建，例如 `docker build --build-arg VERSION=v0.1.5 -t msmp-backend:local server`。
+
+Release 二进制包支持 Linux AMD64、Linux ARM64 和 Windows AMD64。需要使用 Compose 时，请在源码仓库执行上面的镜像构建命令。
 
 ## 项目文档
 
