@@ -5,15 +5,17 @@
         update deploy clean help
 
 # 版本号：优先取最近 git tag，回退 CHANGELOG，再回退 dev
-VERSION ?= $(shell git describe --tags --abbrev=0 2>/dev/null || grep -m1 -oE '\[v?[0-9]+\.[0-9]+\.[0-9]+\]' CHANGELOG.md 2>/dev/null | tr -d '[]' | head -1 || echo dev)
-BUILD_TIME := $(shell date -u +%Y-%m-%dT%H:%M:%SZ)
-COMMIT := $(shell git rev-parse --short HEAD 2>/dev/null || echo unknown)
+VERSION ?= $(or $(shell git describe --tags --abbrev=0 2>/dev/null),$(shell grep -m1 -oE '\[v?[0-9]+\.[0-9]+\.[0-9]+\]' CHANGELOG.md 2>/dev/null | head -1 | tr -d '[]'),dev)
+BUILD_TIME ?= $(shell date -u +%Y-%m-%dT%H:%M:%SZ)
+COMMIT ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo unknown)
 LDFLAGS := -s -w -X main.Version=$(VERSION) -X main.BuildTime=$(BUILD_TIME) -X main.Commit=$(COMMIT)
+SERVER_OUTPUT ?= dist/msmp-server
+GO ?= go
 
 # ── 构建 ────────────────────────────────────────────────────────────────────
 server:
-	mkdir -p dist
-	cd server && go build -ldflags "$(LDFLAGS)" -o ../dist/msmp-server .
+	mkdir -p "$(dir $(SERVER_OUTPUT))"
+	cd server && GOWORK=off CGO_ENABLED=0 $(GO) build -mod=readonly -trimpath -buildvcs=false -ldflags "$(LDFLAGS)" -o "$(abspath $(SERVER_OUTPUT))" .
 
 agent:
 	mkdir -p dist
@@ -132,7 +134,7 @@ clean:
 help:
 	@echo "MSMP Build Commands:"
 	@echo "  make build          - Build server + agent + frontend (version: $(VERSION))"
-	@echo "  make server         - Build server binary"
+	@echo "  make server         - Build server binary (default: dist/msmp-server)"
 	@echo "  make agent          - Build agent (linux/amd64, linux/arm64, windows/amd64)"
 	@echo "  make frontend       - Build frontend (npm run build)"
 	@echo "  make test           - Run all tests"
