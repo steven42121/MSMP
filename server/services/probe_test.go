@@ -43,7 +43,8 @@ func TestProbeHTTPDoesNotExposeQueryOnConnectionFailure(t *testing.T) {
 	}
 }
 
-func TestProbeSSLReportsExpiredCertificate(t *testing.T) {
+func certificateServer(t *testing.T, expiresIn time.Duration) *httptest.Server {
+	t.Helper()
 	pub, key, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
@@ -51,7 +52,7 @@ func TestProbeSSLReportsExpiredCertificate(t *testing.T) {
 	cert := &x509.Certificate{
 		SerialNumber: big.NewInt(1),
 		NotBefore:    time.Now().Add(-48 * time.Hour),
-		NotAfter:     time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(expiresIn),
 	}
 	encoded, err := x509.CreateCertificate(rand.Reader, cert, cert, pub, key)
 	if err != nil {
@@ -60,10 +61,28 @@ func TestProbeSSLReportsExpiredCertificate(t *testing.T) {
 	target := httptest.NewUnstartedServer(http.NotFoundHandler())
 	target.TLS = &tls.Config{Certificates: []tls.Certificate{{Certificate: [][]byte{encoded}, PrivateKey: key}}}
 	target.StartTLS()
-	defer target.Close()
+	t.Cleanup(target.Close)
+	return target
+}
 
+func TestProbeSSLReportsExpiredCertificate(t *testing.T) {
+	target := certificateServer(t, -time.Hour)
 	result := ProbeSSL(context.Background(), target.Listener.Addr().String(), 1)
 	if result.Up || result.Issues != 1 || result.Error != "TLS 证书已过期" {
 		t.Fatalf("unexpected expired certificate result: %+v", result)
+	}
+}
+
+func TestCertificateExpiryUsesThreshold(t *testing.T) {
+	target := certificateServer(t, 14*24*time.Hour)
+	address := target.Listener.Addr().String()
+	if result := probeCertificate(t.Context(), address, 1, 7); !result.Up {
+		t.Fatalf("a certificate outside the warning period was flagged: %+v", result)
+	}
+	if result := probeCertificate(t.Context(), address, 1, 30); result.Up || result.Issues != 14 {
+		t.Fatalf("a certificate inside the warning period passed: %+v", result)
+	}
+	if _, err := certificateMinDays(map[string]string{"min_days": "0"}); err == nil {
+		t.Fatal("zero-day warning threshold was accepted")
 	}
 }

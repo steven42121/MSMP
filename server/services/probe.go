@@ -68,6 +68,10 @@ func ProbeTCP(ctx context.Context, target string, timeoutSec int) ProbeResult {
 
 // ProbeSSL 探测 SSL 证书有效期。
 func ProbeSSL(ctx context.Context, target string, timeoutSec int) ProbeResult {
+	return probeCertificate(ctx, target, timeoutSec, 0)
+}
+
+func probeCertificate(ctx context.Context, target string, timeoutSec, minDays int) ProbeResult {
 	start := time.Now()
 	dialer := tls.Dialer{
 		NetDialer: &net.Dialer{Timeout: time.Duration(timeoutSec) * time.Second},
@@ -93,6 +97,10 @@ func ProbeSSL(ctx context.Context, target string, timeoutSec int) ProbeResult {
 	remainingDays := cert.NotAfter.Sub(now).Hours() / 24
 	if remainingDays <= 0 {
 		return ProbeResult{Latency: latency, Issues: int(math.Ceil(-remainingDays)), Error: "TLS 证书已过期"}
+	}
+	if remainingDays < float64(minDays) {
+		return ProbeResult{Latency: latency, Issues: int(math.Ceil(remainingDays)),
+			Error: fmt.Sprintf("TLS 证书剩余有效期少于 %d 天", minDays)}
 	}
 	result := ProbeResult{Up: true, Latency: latency}
 	if remainingDays < 30 {

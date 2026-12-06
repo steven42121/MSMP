@@ -43,3 +43,14 @@ type BackupPolicyRun struct {
 	Error     string          `gorm:"type:text" json:"error,omitempty"`
 	Report    json.RawMessage `gorm:"serializer:json;type:text" json:"report,omitempty"`
 }
+
+type BackupRecoveryDrill struct {
+	ID          uint      `gorm:"primaryKey" json:"id"`
+	TenantID    uint      `gorm:"not null;index:idx_backup_drills" json:"-"`
+	PolicyID    uint      `gorm:"not null;index:idx_backup_drills" json:"policy_id"`
+	PerformedAt time.Time `gorm:"not null;index:idx_backup_drills,sort:desc" json:"performed_at"`
+	Result      string    `gorm:"size:16;not null" json:"result"`
+	Evidence    string    `gorm:"type:text;not null" json:"evidence"`
+	CreatedBy   uint      `gorm:"not null" json:"created_by"`
+	CreatedAt   time.Time `json:"created_at"`
+}

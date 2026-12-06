@@ -35,6 +35,14 @@ func HostsHandler(w http.ResponseWriter, r *http.Request) {
 		// 查询主机列表
 		var hosts []models.Host
 		query := db.DB.Where("tenant_id = ?", tenantID)
+		groupSQL, groupArgs, ok := hostGroupFilter(r)
+		if !ok {
+			cronError(w, http.StatusBadRequest, "主机分组无效")
+			return
+		}
+		if groupSQL != "" {
+			query = query.Where(groupSQL, groupArgs...)
+		}
 
 		// 筛选条件
 		if status := r.URL.Query().Get("status"); status != "" {

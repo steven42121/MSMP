@@ -31,6 +31,7 @@ type User struct {
 type Host struct {
 	ID            uint           `gorm:"primaryKey" json:"id"`
 	TenantID      uint           `gorm:"index;not null" json:"tenant_id"`
+	GroupID       *uint          `gorm:"index" json:"group_id"`
 	UUID          string         `gorm:"size:64;uniqueIndex;not null" json:"uuid"`
 	Hostname      string         `gorm:"size:128;index" json:"hostname"`
 	OS            string         `gorm:"size:32;index" json:"os"`
@@ -49,6 +50,12 @@ type Host struct {
 	CreatedAt     time.Time      `json:"created_at"`
 	UpdatedAt     time.Time      `json:"updated_at"`
 	DeletedAt     gorm.DeletedAt `gorm:"index" json:"-"`
+}
+
+type HostGroup struct {
+	ID       uint   `gorm:"primaryKey" json:"id"`
+	TenantID uint   `gorm:"not null;uniqueIndex:idx_host_group_name" json:"-"`
+	Name     string `gorm:"size:80;not null;uniqueIndex:idx_host_group_name" json:"name"`
 }
 
 type HostTag struct {
@@ -289,22 +296,26 @@ type AvailProbe struct {
 
 // CronJob Cron 定时任务。
 type CronJob struct {
-	ID          uint      `gorm:"primaryKey" json:"id"`
-	TenantID    uint      `gorm:"index;not null" json:"tenant_id"`
-	Name        string    `gorm:"size:128;not null" json:"name"`
-	Expression  string    `gorm:"size:64;not null" json:"expression"` // sec min hour day month weekday
-	Description string    `gorm:"type:text" json:"description"`
-	TargetType  string    `gorm:"size:32;not null;index:idx_cron_due,priority:1" json:"target_type"`
-	TargetID    uint      `gorm:"default:0" json:"target_id"`
-	Enabled     bool      `gorm:"index:idx_cron_due,priority:2" json:"enabled"`
-	LastRunAt   *time.Time `json:"last_run_at"`
-	LastStatus  string     `gorm:"size:16" json:"last_status"`
-	LastError   string     `gorm:"type:text" json:"last_error"`
-	NextRunAt   *time.Time `gorm:"index:idx_cron_due,priority:3" json:"next_run_at"`
-	RunToken    string     `gorm:"size:36;not null;default:''" json:"-"`
-	RunUntil    *time.Time `json:"-"`
-	CreatedAt   time.Time `json:"created_at"`
-	UpdatedAt   time.Time `json:"updated_at"`
+	ID                  uint       `gorm:"primaryKey" json:"id"`
+	TenantID            uint       `gorm:"index;not null" json:"tenant_id"`
+	Name                string     `gorm:"size:128;not null" json:"name"`
+	Expression          string     `gorm:"size:64;not null" json:"expression"` // sec min hour day month weekday
+	Description         string     `gorm:"type:text" json:"description"`
+	TargetType          string     `gorm:"size:32;not null;index:idx_cron_due,priority:1" json:"target_type"`
+	TargetID            uint       `gorm:"default:0" json:"target_id"`
+	Enabled             bool       `gorm:"index:idx_cron_due,priority:2" json:"enabled"`
+	LastRunAt           *time.Time `json:"last_run_at"`
+	LastStatus          string     `gorm:"size:16" json:"last_status"`
+	LastError           string     `gorm:"type:text" json:"last_error"`
+	NextRunAt           *time.Time `gorm:"index:idx_cron_due,priority:3" json:"next_run_at"`
+	RunToken            string     `gorm:"size:36;not null;default:''" json:"-"`
+	RunUntil            *time.Time `json:"-"`
+	ScheduledDueAt      *time.Time `json:"-"`
+	ScheduledLeaseUntil *time.Time `json:"-"`
+	ScheduledStatus     string     `gorm:"size:16" json:"-"`
+	ScheduledError      string     `gorm:"type:text" json:"-"`
+	CreatedAt           time.Time  `json:"created_at"`
+	UpdatedAt           time.Time  `json:"updated_at"`
 }
 
 // CronLog Cron 任务执行日志。

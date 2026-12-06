@@ -1,9 +1,11 @@
 import React, { useEffect, useState, useCallback } from 'react';
-import { Table, Button, Input, Space, Tag, Select, Popconfirm, message, Modal, Form, Typography, Card } from 'antd';
+import { Alert, Table, Button, Input, Space, Tag, Select, Popconfirm, message, Modal, Form, Typography, Card } from 'antd';
 import { ReloadOutlined, PlusOutlined, DesktopOutlined, SearchOutlined, DownloadOutlined, DeleteOutlined } from '@ant-design/icons';
 import { useNavigate } from 'react-router-dom';
 import client from '../api/client';
 import { useThemeStore } from '../store/theme';
+import { useAuthStore } from '../store/auth';
+import { HostGroupAssignment, HostGroupFilter, HostGroupManager, useHostGroupFilter, useHostGroups } from '../components/HostGroups';
 import { formatBytes, exportCSV } from '../utils/format';
 
 const { Text } = Typography;
@@ -35,7 +37,7 @@ const osOptions = [
   ]},
 ];
 
-export default function HostList() {
+function HostListWorkspace() {
   const navigate = useNavigate();
   const { dark } = useThemeStore();
   const [data, setData] = useState([]);
@@ -50,24 +52,41 @@ export default function HostList() {
   const [submitting, setSubmitting] = useState(false);
   const [createdToken, setCreatedToken] = useState(null);
   const [selectedIDs, setSelectedIDs] = useState([]);
+  const [group, setGroup] = useHostGroupFilter();
+  const { groups, error: groupError, refresh: refreshGroups } = useHostGroups();
+  const [groupsOpen, setGroupsOpen] = useState(false);
+  const [assigning, setAssigning] = useState(null);
+  const isAdmin = useAuthStore((state) => state.user?.role === 'admin');
+  const [loadError, setLoadError] = useState('');
   const [form] = Form.useForm();
 
-  const load = useCallback(async () => {
+  const load = useCallback(async (signal) => {
     setLoading(true);
+    setSelectedIDs([]);
     try {
-      const resp = await client.get()('/hosts', {
-        params: { page, page_size: pageSize, keyword, status, os: osFilter },
+      const resp = await client.request('GET', '/hosts', {
+        signal, params: { page, page_size: pageSize, keyword, status, os: osFilter, group_id: group },
       });
+      if (signal?.aborted) return;
       setData(resp.data || []);
       setTotal(resp.total || 0);
+      setLoadError('');
     } catch (e) {
-      setData([]);
+      if (!signal?.aborted) {
+        setData([]);
+        setTotal(0);
+        setLoadError(e.response?.data?.error || '无法加载主机');
+      }
     } finally {
-      setLoading(false);
+      if (!signal?.aborted) setLoading(false);
     }
-  }, [page, pageSize, keyword, status, osFilter]);
+  }, [page, pageSize, keyword, status, osFilter, group]);
 
-  useEffect(() => { load(); }, [load]);
+  useEffect(() => {
+    const controller = new AbortController();
+    load(controller.signal);
+    return () => controller.abort();
+  }, [load]);
 
   const handleCreate = async () => {
     try {
@@ -103,6 +122,10 @@ export default function HostList() {
   };
 
   const columns = [
+    {
+      title: '分组', dataIndex: 'group_id',
+      render: (id) => id ? groups.find((item) => item.id === id)?.name || '—' : '未分组',
+    },
     {
       title: '主机名', dataIndex: 'hostname', key: 'hostname',
       render: (t, r) => (
@@ -153,6 +176,10 @@ export default function HostList() {
       {/* Filter bar */}
       <Card className="liquid-glass" style={{ marginBottom: 16, borderRadius: 16, border: 'none' }}>
         <Space wrap size={12} className="filter-bar">
+          <HostGroupFilter groups={groups} error={groupError} value={group}
+            onChange={(value) => { setPage(1); setGroup(value); }} />
+          {isAdmin && <Button onClick={() => setGroupsOpen(true)}>管理分组</Button>}
+          {isAdmin && selectedIDs.length > 0 && <Button onClick={() => setAssigning(selectedIDs)}>移动到分组</Button>}
           <Input.Search
             placeholder="搜索主机名或IP"
             allowClear
@@ -184,7 +211,7 @@ export default function HostList() {
             options={osOptions}
             suffixIcon={<DesktopOutlined />}
           />
-          <Button icon={<ReloadOutlined />} onClick={load} loading={loading}>刷新</Button>
+          <Button icon={<ReloadOutlined />} onClick={() => load()} loading={loading}>刷新</Button>
           <Button icon={<DownloadOutlined />} onClick={() => exportCSV(data, [
             { title: '主机名', dataIndex: 'hostname' },
             { title: '操作系统', dataIndex: 'os' },
@@ -204,6 +231,13 @@ export default function HostList() {
           </Button>
         </Space>
       </Card>
+      {loadError && <Alert type="error" showIcon message={loadError} style={{ marginBottom: 16 }} />}
+      {groupsOpen && <HostGroupManager groups={groups} onChange={() => { refreshGroups(); load(); }}
+        onClose={() => setGroupsOpen(false)} onDelete={(id) => {
+          if (String(id) === group) { setPage(1); setGroup(''); }
+        }} />}
+      {assigning && <HostGroupAssignment groups={groups} hostIDs={assigning} onClose={() => setAssigning(null)}
+        onSave={() => { setAssigning(null); load(); }} />}
 
       {/* Table */}
       <Card className="liquid-glass" style={{ borderRadius: 16, border: 'none' }}>
@@ -215,6 +249,7 @@ export default function HostList() {
           scroll={{ x: 'max-content' }}
           size="middle"
           rowSelection={{
+            selectedRowKeys: selectedIDs,
             onChange: (_, rows) => setSelectedIDs(rows.map((r) => r.id)),
             preserveSelectedRowKeys: false,
           }}
@@ -274,4 +309,9 @@ export default function HostList() {
       </Modal>
     </div>
   );
+}
+
+export default function HostList() {
+  const tenant = useAuthStore((state) => state.tenant?.id);
+  return <HostListWorkspace key={tenant} />;
 }

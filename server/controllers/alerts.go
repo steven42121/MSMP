@@ -45,6 +45,16 @@ func AlertsHandler(w http.ResponseWriter, r *http.Request) {
 	var events []models.HostEvent
 
 	query := filterAlerts(db.DB.WithContext(r.Context()).Where("tenant_id = ?", tenantID), r)
+	groupSQL, groupArgs, ok := hostGroupFilter(r)
+	if !ok {
+		cronError(w, http.StatusBadRequest, "主机分组无效")
+		return
+	}
+	if groupSQL != "" {
+		hosts := db.DB.Model(&models.Host{}).Select("id").Where("tenant_id = ?", tenantID).
+			Where(groupSQL, groupArgs...)
+		query = query.Where("host_id IN (?)", hosts)
+	}
 
 	if level := r.URL.Query().Get("level"); level != "" {
 		query = query.Where("level = ?", level)

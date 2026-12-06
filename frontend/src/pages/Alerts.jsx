@@ -2,6 +2,7 @@ import React, { useEffect, useState, useCallback, useRef } from 'react';
 import { Alert, Table, Card, Tag, Space, Select, Button, InputNumber, Popconfirm, message, Typography, Modal, Row, Col, Statistic } from 'antd';
 import { ReloadOutlined, AlertOutlined, BellOutlined, PauseOutlined, RobotOutlined, FireOutlined, WarningOutlined, InfoCircleOutlined } from '@ant-design/icons';
 import { Link, useSearchParams } from 'react-router-dom';
+import { HostGroupFilter, useHostGroups } from '../components/HostGroups';
 import dayjs from 'dayjs';
 import client from '../api/client';
 import { useAuthStore } from '../store/auth';
@@ -71,9 +72,11 @@ function BackupDeliveries({ alert, onClose }) {
   );
 }
 
-export default function Alerts() {
+function AlertsWorkspace() {
   const isAdmin = useAuthStore((state) => state.user?.role === 'admin');
   const [params, setParams] = useSearchParams();
+  const group = params.get('group_id') || '';
+  const { groups, error: groupError } = useHostGroups();
   const source = isAdmin && params.get('source') === 'backup' ? 'backup' : '';
   const ackParam = params.get('ack');
   const ack = ackParam === 'true' || ackParam === 'false' ? ackParam : '';
@@ -104,12 +107,12 @@ export default function Alerts() {
 
   const loadStats = useCallback(async () => {
     try {
-      const resp = await client.get()('/alert-stats');
+      const resp = await client.get()('/alert-stats', { group_id: group });
       setStats(resp);
     } catch (e) {
       setStats(null);
     }
-  }, []);
+  }, [group]);
 
   useEffect(() => { loadStats(); }, [loadStats]);
 
@@ -141,7 +144,7 @@ export default function Alerts() {
     setLoading(true);
     try {
       const resp = await client.request('GET', '/alerts', {
-        params: { page, page_size: pageSize, level, host_id: hostID, ack, source },
+        params: { page, page_size: pageSize, level, host_id: hostID, ack, source, group_id: group },
         signal: controller.signal,
       });
       if (controller.signal.aborted) return;
@@ -156,7 +159,7 @@ export default function Alerts() {
     } finally {
       if (!controller.signal.aborted) setLoading(false);
     }
-  }, [page, pageSize, level, hostID, ack, source]);
+  }, [page, pageSize, level, hostID, ack, source, group]);
 
   useEffect(() => { loadHosts(); }, []);
   useEffect(() => {
@@ -382,8 +385,11 @@ export default function Alerts() {
             style={{ width: 240 }}
             value={hostID || undefined}
             onChange={(v) => { setHostID(v || ''); setPage(1); }}
-            options={hosts.map((h) => ({ value: String(h.id), label: `${h.hostname} (${h.ip})` }))}
+            options={hosts.filter((h) => !group || String(h.group_id ?? 'ungrouped') === group)
+              .map((h) => ({ value: String(h.id), label: `${h.hostname} (${h.ip})` }))}
           />
+          <HostGroupFilter groups={groups} error={groupError} value={group}
+            onChange={(value) => { setHostID(''); setFilter('group_id', value); }} />
           <Select
             aria-label="处理状态"
             placeholder="处理状态"
@@ -446,4 +452,9 @@ export default function Alerts() {
       </Modal>
     </div>
   );
+}
+
+export default function Alerts() {
+  const tenant = useAuthStore((state) => state.tenant?.id);
+  return <AlertsWorkspace key={tenant} />;
 }

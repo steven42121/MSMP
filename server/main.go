@@ -67,6 +67,7 @@ func main() {
 
 	// 初始化集群状态
 	clusterState := clustering.NewClusterState(cfg)
+	clusterState.SetProbeCatalogDigest(controllers.ProbeCatalogDigest())
 	// 从数据库加载集群节点（优先于静态配置 server.nodes）
 	controllers.LoadClusterNodes(clusterState)
 	// 定期刷新节点列表（前端增删节点后各节点自动感知）
@@ -125,6 +126,8 @@ func main() {
 	// 主机管理接口
 	mux.HandleFunc("/api/hosts", controllers.Audit("manage", "host", controllers.HostsHandler))
 	mux.HandleFunc("/api/hosts/", controllers.HostDetailHandler)
+	mux.HandleFunc("/api/host-groups", controllers.RequireRole([]string{"admin", "member"}, controllers.HostGroupsHandler))
+	mux.HandleFunc("/api/host-groups/", controllers.RequireRole([]string{"admin", "member"}, controllers.HostGroupHandler))
 	mux.HandleFunc("/api/backup-targets", controllers.RequireRole([]string{"admin"}, controllers.BackupTargetsHandler))
 	mux.HandleFunc("/api/backup-policies", controllers.RequireRole([]string{"admin"}, controllers.BackupPoliciesHandler))
 	mux.HandleFunc("/api/backup-policies/", controllers.RequireRole([]string{"admin"}, controllers.BackupPolicyHandler))
@@ -156,6 +159,9 @@ func main() {
 
 	// 插件管理
 	mux.HandleFunc("/api/plugins", controllers.RequireRole([]string{"admin"}, controllers.PluginsHandler))
+	mux.HandleFunc("/api/plugins/probe-diagnostics", controllers.RequireRole([]string{"admin"}, func(w http.ResponseWriter, r *http.Request) {
+		controllers.ProbeCatalogDiagnosticsHandler(w, r, clusterState)
+	}))
 	mux.HandleFunc("/api/plugins/instances", controllers.RequireRole([]string{"admin"}, controllers.PluginInstancesHandler))
 	mux.HandleFunc("/api/plugins/instances/", controllers.RequireRole([]string{"admin"}, func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasSuffix(r.URL.Path, "/test") {

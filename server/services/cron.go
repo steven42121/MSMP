@@ -75,6 +75,10 @@ func ClaimCronRun(ctx context.Context, database *gorm.DB, job *models.CronJob, n
 		}
 		query = sameCronOccurrence(query, job.NextRunAt)
 		updates["next_run_at"] = *nextRunAt
+		updates["scheduled_due_at"] = *job.NextRunAt
+		updates["scheduled_lease_until"] = leaseUntil
+		updates["scheduled_status"] = "running"
+		updates["scheduled_error"] = ""
 	}
 	result := query.UpdateColumns(updates)
 	if result.Error != nil || result.RowsAffected == 0 {

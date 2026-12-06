@@ -14,6 +14,8 @@ import ReactECharts from 'echarts-for-react';
 import dayjs from 'dayjs';
 import { Link } from 'react-router-dom';
 import client from '../api/client';
+import BackupSchedule, { needsScheduleAttention } from '../components/BackupSchedule';
+import { HostGroupFilter, useHostGroupFilter, useHostGroups, withHostGroup } from '../components/HostGroups';
 import { useAuthStore } from '../store/auth';
 import { useThemeStore } from '../store/theme';
 import { exportCSV } from '../utils/format';
@@ -107,7 +109,7 @@ function BackupSummary({ policies, loading, error }) {
   const priority = (policy) => {
     const result = policy.last_counts;
     if (result?.stale || result?.missing) return 0;
-    if (failed(policy) || result?.unknown) return 1;
+    if (failed(policy) || result?.unknown || needsScheduleAttention(policy.schedule)) return 1;
     return 2;
   };
   const recent = [...(policies ?? [])]
@@ -131,6 +133,7 @@ function BackupSummary({ policies, loading, error }) {
                 </Text>
               </div>
               <Space size={4} wrap className="duty-tags">
+                <BackupSchedule policy={policy} />
                 {failed(policy) && <Tag color="orange">读取失败</Tag>}
                 {Boolean(result?.stale) && <Tag color="orange">{result.stale} 超时</Tag>}
                 {Boolean(result?.missing) && <Tag color="red">{result.missing} 缺失</Tag>}
@@ -147,7 +150,8 @@ function BackupSummary({ policies, loading, error }) {
   );
 }
 
-function DutyDashboard({ isAdmin }) {
+function DutyDashboard({ isAdmin, group, setGroup }) {
+  const { groups, error: groupError } = useHostGroups();
   const dark = useThemeStore((state) => state.dark);
   const [data, setData] = useState({});
   const [errors, setErrors] = useState([]);
@@ -161,7 +165,9 @@ function DutyDashboard({ isAdmin }) {
     inFlight.current = controller;
     setRefreshing(true);
 
-    const get = (path, params) => client.request('GET', path, { params, signal: controller.signal });
+    const get = (path, params) => client.request('GET', path, {
+      params: { ...params, group_id: group }, signal: controller.signal,
+    });
     const sources = [
       ['hosts', '主机', get('/hosts', { page_size: HOST_SAMPLE_LIMIT })],
       ['online', '在线主机', get('/hosts', { status: 'online', page_size: 1 })],
@@ -193,7 +199,7 @@ function DutyDashboard({ isAdmin }) {
     } finally {
       if (inFlight.current === controller) inFlight.current = null;
     }
-  }, [isAdmin]);
+  }, [isAdmin, group]);
 
   useEffect(() => {
     refresh();
@@ -239,6 +245,7 @@ function DutyDashboard({ isAdmin }) {
       <header className="page-header">
         <h1 className="page-title">值班总览</h1>
         <div className="duty-refresh">
+          <HostGroupFilter groups={groups} error={groupError} value={group} onChange={setGroup} />
           <Text type="secondary">{refreshedAt ? `上次完整更新 ${dayjs(refreshedAt).format('HH:mm:ss')}` : refreshing ? '正在读取…' : '等待完整更新'}</Text>
           <Button icon={<ReloadOutlined />} loading={refreshing} onClick={refresh}>刷新</Button>
         </div>
@@ -250,7 +257,7 @@ function DutyDashboard({ isAdmin }) {
 
       <section aria-label="值班指标" className="duty-summaries">
         {summaries.map(({ label, value, icon: Icon, to, tone }) => (
-          <Link className={`duty-summary duty-${tone}`} key={label} to={to}>
+          <Link className={`duty-summary duty-${tone}`} key={label} to={withHostGroup(to, group)}>
             <div className="duty-summary-caption"><Icon /><span>{label}</span><ArrowRightOutlined /></div>
             <strong className="duty-summary-value">{value ?? '—'}</strong>
           </Link>
@@ -258,7 +265,7 @@ function DutyDashboard({ isAdmin }) {
       </section>
 
       <div className={`duty-panels${isAdmin ? ' duty-panels-pair' : ''}`}>
-        <Card className="duty-panel" title={<><WarningOutlined /> 最近未确认告警</>} extra={<Link to={ALERT_FILTER}>查看告警 <ArrowRightOutlined /></Link>}>
+        <Card className="duty-panel" title={<><WarningOutlined /> 最近未确认告警</>} extra={<Link to={withHostGroup(ALERT_FILTER, group)}>查看告警 <ArrowRightOutlined /></Link>}>
           <List
             className="duty-list"
             dataSource={recentAlerts || []}
@@ -268,7 +275,7 @@ function DutyDashboard({ isAdmin }) {
                 <List.Item className="duty-row">
                   <Tag color={level?.color}>{item.type === 'backup' ? '备份' : level?.label || item.level}</Tag>
                   <div className="duty-item">
-                    <Link className="duty-item-title" to={item.type === 'backup' ? BACKUP_ALERT_FILTER : ALERT_FILTER}>{item.message}</Link>
+                    <Link className="duty-item-title" to={withHostGroup(item.type === 'backup' ? BACKUP_ALERT_FILTER : ALERT_FILTER, group)}>{item.message}</Link>
                     <Text type="secondary" className="duty-item-details">{dayjs(item.created_at).format('MM-DD HH:mm')}</Text>
                   </div>
                 </List.Item>
@@ -306,5 +313,7 @@ function DutyDashboard({ isAdmin }) {
 export default function Dashboard() {
   const user = useAuthStore((state) => state.user);
   const tenant = useAuthStore((state) => state.tenant);
-  return <DutyDashboard key={`${tenant?.id}:${user?.id}:${user?.role}`} isAdmin={user?.role === 'admin'} />;
+  const [group, setGroup] = useHostGroupFilter();
+  return <DutyDashboard key={`${tenant?.id}:${user?.id}:${user?.role}:${group}`}
+    isAdmin={user?.role === 'admin'} group={group} setGroup={setGroup} />;
 }

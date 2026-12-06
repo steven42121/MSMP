@@ -186,8 +186,10 @@ function CronWorkspace() {
   const [notifications, notificationContext] = message.useMessage();
   const activeLoad = useRef(null);
   const openPolicy = useRef('');
+  const openJob = useRef('');
   const [params, setParams] = useSearchParams();
   const requestedPolicyID = params.get('target_type') === 'backup' ? params.get('target_id') : null;
+  const requestedJobID = params.get('job_id');
 
   const load = useCallback(async () => {
     activeLoad.current?.abort();
@@ -237,6 +239,17 @@ function CronWorkspace() {
   const matchingJobs = requestedPolicyID
     ? jobs.filter((job) => job.target_type === 'backup' && String(job.target_id) === requestedPolicyID)
     : jobs;
+  const requestedJob = matchingJobs.find((job) => String(job.id) === requestedJobID);
+  useEffect(() => {
+    if (!requestedJobID) {
+      openJob.current = '';
+      return;
+    }
+    if (!loading && !jobsError && requestedJob && openJob.current !== requestedJobID) {
+      openJob.current = requestedJobID;
+      setHistory(requestedJob);
+    }
+  }, [loading, jobsError, requestedJob, requestedJobID]);
   useEffect(() => {
     if (!requestedPolicyID) {
       openPolicy.current = '';

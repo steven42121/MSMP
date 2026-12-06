@@ -23,7 +23,7 @@ func TestBackupPolicyCronLifecycle(t *testing.T) {
 	admin, _, _ := setupCronFlow(t)
 	if err := db.DB.AutoMigrate(&models.Host{}, &models.HostEvent{}, &models.AuditLog{},
 		&models.BackupPolicy{}, &models.BackupPolicyRun{}, &models.ChannelBinding{},
-		&models.PluginInstance{}, &models.ProbeNotice{}); err != nil {
+		&models.PluginInstance{}, &models.ProbeNotice{}, &models.BackupRecoveryDrill{}); err != nil {
 		t.Fatal(err)
 	}
 	host := models.Host{TenantID: admin.TenantID, UUID: "scheduled-pve", Hostname: "Scheduled PVE"}
@@ -81,11 +81,21 @@ func TestBackupPolicyCronLifecycle(t *testing.T) {
 	policyPath := fmt.Sprintf("/api/backup-policies/%d", policy.ID)
 	historyPath := policyPath + "/history"
 	runPath := policyPath + "/run"
+	drillsPath := policyPath + "/drills"
 	readProbeResponse[map[string]string](t, requestAsUser(policyDetail, "GET", historyPath, "", foreign), http.StatusNotFound)
 	readProbeResponse[map[string]string](t, requestAsUser(policyDetail, "PUT", policyPath, `{"platform":"vsphere"}`, admin), http.StatusBadRequest)
 	readProbeResponse[map[string]string](t, requestAsUser(policyDetail, "POST", runPath, "", member), http.StatusForbidden)
 	readProbeResponse[map[string]string](t, requestAsUser(policyDetail, "POST", runPath, "", foreign), http.StatusNotFound)
 	readProbeResponse[map[string]string](t, requestAsUser(policyDetail, "GET", runPath, "", admin), http.StatusMethodNotAllowed)
+	drillBody := fmt.Sprintf(`{"performed_at":%q,"result":"passed","evidence":"Booted isolated restore"}`, time.Now().Add(-time.Hour).UTC().Format(time.RFC3339))
+	readProbeResponse[map[string]string](t, requestAsUser(policyDetail, "POST", drillsPath, drillBody, member), http.StatusForbidden)
+	readProbeResponse[map[string]string](t, requestAsUser(policyDetail, "POST", drillsPath, drillBody, foreign), http.StatusNotFound)
+	readProbeResponse[map[string]string](t, requestAsUser(policyDetail, "POST", drillsPath, `{"result":"passed"}`, admin), http.StatusBadRequest)
+	drill := readProbeResponse[models.BackupRecoveryDrill](t, requestAsUser(policyDetail, "POST", drillsPath, drillBody, admin), http.StatusCreated)
+	drills := readProbeResponse[[]models.BackupRecoveryDrill](t, requestAsUser(policyDetail, "GET", drillsPath, "", admin), http.StatusOK)
+	if len(drills) != 1 || drills[0].ID != drill.ID || drill.CreatedBy != admin.ID {
+		t.Fatalf("unexpected recovery drills: %+v", drills)
+	}
 
 	directRun := readProbeResponse[models.BackupPolicyRun](t, requestAsUser(policyDetail, "POST", runPath, "", admin), http.StatusCreated)
 	if directRun.ID == 0 || directRun.PolicyID != policy.ID || directRun.Status != "success" || directRun.Trigger != "manual" {
@@ -109,6 +119,13 @@ func TestBackupPolicyCronLifecycle(t *testing.T) {
 	readProbeResponse[map[string]string](t, requestAsUser(policyDetail, "DELETE", policyPath, "", admin), http.StatusConflict)
 
 	readProbeResponse[models.CronJob](t, requestAsUser(CronJobRunHandler, "POST", jobPath+"/run", "", admin), http.StatusOK)
+	firstView := readProbeResponse[backupPolicyView](t, requestAsUser(policyDetail, "GET", policyPath, "", admin), http.StatusOK)
+	if firstView.Schedule.Status != "waiting" || firstView.Schedule.JobID != job.ID {
+		t.Fatalf("manual check changed scheduled state: %+v", firstView.Schedule)
+	}
+	if firstView.LastDrill == nil || firstView.LastDrill.Result != "passed" || !firstView.LastDrill.PerformedAt.Equal(drill.PerformedAt) {
+		t.Fatalf("policy view didn't return the latest drill: %+v", firstView.LastDrill)
+	}
 	detail := readProbeResponse[models.BackupPolicy](t, requestAsUser(policyDetail, "GET", policyPath, "", admin), http.StatusOK)
 	if detail.LastStatus != "success" || detail.LastCounts == nil || detail.LastCounts.Stale != 1 {
 		t.Fatalf("unexpected policy result: %+v", detail)
@@ -146,6 +163,10 @@ func TestBackupPolicyCronLifecycle(t *testing.T) {
 	phase.Store(2)
 	runScheduled()
 	checkOpen(0)
+	view := readProbeResponse[backupPolicyView](t, requestAsUser(policyDetail, "GET", policyPath, "", admin), http.StatusOK)
+	if view.Schedule.Status != "ready" || view.Schedule.LastDueAt == nil {
+		t.Fatalf("scheduled result was not recorded: %+v", view.Schedule)
+	}
 	history := readProbeResponse[[]models.BackupPolicyRun](t, requestAsUser(policyDetail, "GET", historyPath, "", admin), http.StatusOK)
 	var latest services.BackupProbeReport
 	if len(history) != 6 || json.Unmarshal(history[0].Report, &latest) != nil || len(latest.Items) != 1 ||
@@ -194,7 +215,27 @@ func TestBackupPolicyCronLifecycle(t *testing.T) {
 	if err := db.DB.Transaction(recordOlder); !errors.Is(err, errBackupPolicyChanged) {
 		t.Fatalf("prior policy version accepted after threshold change: %v", err)
 	}
+	if err := db.DB.Model(&binding).UpdateColumn("enabled", false).Error; err != nil {
+		t.Fatal(err)
+	}
+	runScheduled()
+	if err := db.DB.Model(&binding).UpdateColumn("enabled", true).Error; err != nil {
+		t.Fatal(err)
+	}
+	readProbeResponse[models.BackupPolicyRun](t, requestAsUser(policyDetail, "POST", runPath, "", admin), http.StatusCreated)
+	view = readProbeResponse[backupPolicyView](t, requestAsUser(policyDetail, "GET", policyPath, "", admin), http.StatusOK)
+	if view.LastStatus != "success" || view.Schedule.Status != "failed" || view.Schedule.Error == "" {
+		t.Fatalf("manual success hid the scheduled failure: %+v", view)
+	}
+	runScheduled()
+	view = readProbeResponse[backupPolicyView](t, requestAsUser(policyDetail, "GET", policyPath, "", admin), http.StatusOK)
+	if view.Schedule.Status != "ready" || view.Schedule.Error != "" {
+		t.Fatalf("scheduled recovery wasn't recorded: %+v", view.Schedule)
+	}
 	readProbeResponse[map[string]string](t, requestAsUser(CronJobDetailHandler, "DELETE", jobPath, "", admin), http.StatusOK)
 	readProbeResponse[map[string]string](t, requestAsUser(policyDetail, "DELETE", policyPath, "", admin), http.StatusOK)
 	readProbeResponse[map[string]string](t, requestAsUser(policyDetail, "GET", historyPath, "", admin), http.StatusNotFound)
+	if err := db.DB.First(&drill, drill.ID).Error; !errors.Is(err, gorm.ErrRecordNotFound) {
+		t.Fatalf("policy deletion left a drill record: %v", err)
+	}
 }

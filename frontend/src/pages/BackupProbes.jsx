@@ -16,6 +16,8 @@ import {
 } from '@ant-design/icons';
 import { Link, useSearchParams } from 'react-router-dom';
 import client from '../api/client';
+import BackupSchedule, { backupJobsLink } from '../components/BackupSchedule';
+import RecoveryDrills, { RecoveryDrillStatus } from '../components/RecoveryDrills';
 import { useAuthStore } from '../store/auth';
 import './backup-probes.css';
 
@@ -478,7 +480,6 @@ function PolicyHistory({ policy, target, onClose, revision, checking, focusRunId
 
 function BackupPolicies({ targets, targetError, refreshTargets, selected, onSelect }) {
   const [policies, setPolicies] = useState(null);
-  const [jobs, setJobs] = useState(null);
   const [error, setError] = useState('');
   const [revision, setRevision] = useState(0);
   const [editor, setEditor] = useState(null);
@@ -503,13 +504,6 @@ function BackupPolicies({ targets, targetError, refreshTargets, selected, onSele
       })
       .catch((err) => {
         if (!controller.signal.aborted) setError(errorMessage(err, '无法读取备份策略'));
-      });
-    client.request('GET', '/cron-jobs', config)
-      .then((rows) => {
-        if (!controller.signal.aborted) setJobs(Array.isArray(rows) ? rows : []);
-      })
-      .catch(() => {
-        if (!controller.signal.aborted) setJobs(null);
       });
     return () => controller.abort();
   }, [revision]);
@@ -582,8 +576,6 @@ function BackupPolicies({ targets, targetError, refreshTargets, selected, onSele
       {policies?.length > 0 && (
         <div className="backup-policy-list">
           {policies.map((item) => {
-            const linked = jobs?.filter((job) => job.target_type === 'backup' && job.target_id === item.id);
-            const schedules = linked?.filter((job) => job.enabled).length || 0;
             const shown = policy?.id === item.id;
             return (
               <article className="backup-policy" key={item.id} aria-label={item.name} data-selected={shown}>
@@ -599,11 +591,12 @@ function BackupPolicies({ targets, targetError, refreshTargets, selected, onSele
                       : <ReportCounts counts={item.last_counts} />
                   )}
                   {item.last_status === 'error' && <Tag color="warning" title={item.last_error}>检查失败</Tag>}
+                  <RecoveryDrillStatus drill={item.last_drill} />
+                  {item.last_drill && <small>最近演练 {localTime(item.last_drill.performed_at)}</small>}
                 </div>
                 <div className="backup-policy-schedule">
-                  {linked && <Tag color={schedules ? 'processing' : 'default'}>
-                    {schedules ? `运行计划 ${schedules} 项` : linked.length ? '计划已暂停' : '待设置计划'}
-                  </Tag>}
+                  <BackupSchedule policy={item} />
+                  {item.schedule?.next_run_at && <small>计划时间 {localTime(item.schedule.next_run_at)}</small>}
                   <Tag color={item.alert_enabled ? 'processing' : 'default'}>{item.alert_enabled ? '通知已开启' : '通知已关闭'}</Tag>
                 </div>
                 <div className="backup-policy-actions">
@@ -611,7 +604,7 @@ function BackupPolicies({ targets, targetError, refreshTargets, selected, onSele
                     title="按已保存的策略检查并记录结果，告警由定时检查更新"
                     loading={checking === item.id} disabled={checking !== null || deleting === item.id}
                     onClick={() => checkPolicy(item)}>立即检查</Button>
-                  <Link to={`/cron-jobs?target_type=backup&target_id=${item.id}`}>{linked?.length ? '管理计划' : '设置计划'}</Link>
+                  <Link to={backupJobsLink(item)}>{item.schedule?.jobs ? '管理计划' : '设置计划'}</Link>
                   <Button type="link" size="small" onClick={() => onSelect(shown ? '' : String(item.id))}
                     aria-expanded={shown}>历史</Button>
                   <Button type="link" size="small" disabled={checking === item.id}
@@ -629,10 +622,13 @@ function BackupPolicies({ targets, targetError, refreshTargets, selected, onSele
       )}
       {selected && !policy && policies && <Alert showIcon type="info" message="该备份策略已不可用" />}
       {policy && (
-        <PolicyHistory key={`${policy.id}:${lastManualRun?.policy_id === policy.id ? lastManualRun.id : ''}`}
-          policy={policy} target={findTarget(policy)} revision={revision} checking={checking === policy.id}
-          focusRunId={lastManualRun?.policy_id === policy.id ? lastManualRun.id : undefined}
-          onClose={() => onSelect('')} />
+        <>
+          <PolicyHistory key={`${policy.id}:${lastManualRun?.policy_id === policy.id ? lastManualRun.id : ''}`}
+            policy={policy} target={findTarget(policy)} revision={revision} checking={checking === policy.id}
+            focusRunId={lastManualRun?.policy_id === policy.id ? lastManualRun.id : undefined}
+            onClose={() => onSelect('')} />
+          <RecoveryDrills key={policy.id} policyID={policy.id} revision={revision} onSaved={refresh} formatTime={localTime} />
+        </>
       )}
       {editor && (
         <PolicyEditor existing={editor.existing} targets={targets || []} onCancel={() => setEditor(null)} onSave={(saved) => {

@@ -3,12 +3,29 @@ package clustering
 import (
 	"encoding/json"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"MSMP/server/config"
 )
+
+func TestProbeCatalogPeerDigestExpires(t *testing.T) {
+	state := makeState("http://node-a", []string{"http://node-b", "http://node-c"})
+	now := time.Date(2026, 12, 7, 0, 0, 0, 0, time.UTC)
+	state.SetProbeCatalogDigest(strings.Repeat("a", 64))
+	state.rememberCatalog("http://node-b", strings.Repeat("b", 64), now)
+	state.rememberCatalog("http://node-c", "invalid", now)
+	nodes := state.ProbeCatalogNodes(now)
+	if len(nodes) != 3 || !nodes[0].Local || nodes[0].Digest == nodes[1].Digest ||
+		nodes[1].Digest == "" || nodes[2].Digest != "" {
+		t.Fatalf("unexpected catalogue observations: %+v", nodes)
+	}
+	if got := state.ProbeCatalogNodes(now.Add(deadThreshold)); got[1].Digest != "" {
+		t.Fatalf("stale node still reported a digest: %+v", got[1])
+	}
+}
 
 func makeState(advertise string, nodes []string) *ClusterState {
 	cfg := &config.Config{}

@@ -8,12 +8,14 @@ import {
 import { Link } from 'react-router-dom';
 import client from '../api/client';
 import PluginConfigFields from '../components/PluginConfigFields';
+import ProbeDiagnostics from '../components/ProbeDiagnostics';
 import { configDefaults, filterPlugins, pluginCategories, pluginConfig } from '../utils/pluginCatalog';
 import '../styles/plugins.css';
 
 const icons = {
   'probe-blackbox': DeploymentUnitOutlined, 'probe-http': GlobalOutlined, 'probe-tcp': ApiOutlined,
   'probe-ssl': SafetyCertificateOutlined, 'collector-ssh': CodeOutlined, 'collector-wac': WindowsOutlined,
+  'probe-cert-expiry': SafetyCertificateOutlined,
   'collector-winrm': WindowsOutlined, 'collector-pve': DatabaseOutlined, 'notify-smtp': MailOutlined,
   'notify-webhook': ApiOutlined, 'notify-dingtalk': DingdingOutlined, 'notify-slack': SlackOutlined,
   'notify-wecom': WechatOutlined, 'notify-feishu': SendOutlined,
@@ -206,6 +208,7 @@ export default function Plugins() {
           children: <Table rowKey="id" loading={loading} dataSource={instances} columns={instanceColumns}
             pagination={false} scroll={{ x: 545 }} locale={{ emptyText: '暂无通知渠道' }} />,
         },
+        { key: 'diagnostics', label: '探测诊断', children: <ProbeDiagnostics /> },
       ]} />
       <Modal title={editing ? '编辑通知渠道' : '添加通知渠道'} open={modalOpen} forceRender
         onOk={save} onCancel={() => setModalOpen(false)} okText="保存" cancelText="取消" confirmLoading={saving}>

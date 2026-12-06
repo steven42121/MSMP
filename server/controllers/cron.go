@@ -241,12 +241,18 @@ func CronJobDetailHandler(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		err := writeCronJob(conn, job, func(tx *gorm.DB) error {
-			result := editableCronJob(tx, previous, now).Updates(map[string]any{
+			updates := map[string]any{
 				"name": job.Name, "expression": job.Expression, "description": job.Description,
 				"target_type": job.TargetType, "target_id": job.TargetID,
 				"enabled": job.Enabled, "next_run_at": job.NextRunAt,
 				"run_token": "", "run_until": nil, "updated_at": now,
-			})
+			}
+			if job.Expression != previous.Expression || job.TargetID != previous.TargetID ||
+				job.TargetType != previous.TargetType || (job.Enabled && !previous.Enabled) {
+				updates["scheduled_due_at"], updates["scheduled_lease_until"] = nil, nil
+				updates["scheduled_status"], updates["scheduled_error"] = "", ""
+			}
+			result := editableCronJob(tx, previous, now).Updates(updates)
 			if result.Error != nil {
 				return result.Error
 			}
@@ -401,12 +407,19 @@ func executeCronJob(ctx context.Context, job *models.CronJob, scheduled bool) er
 	recordCtx, stop := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer stop()
 	err := db.DB.WithContext(recordCtx).Transaction(func(tx *gorm.DB) error {
+		finishedState := func() map[string]any {
+			updates := map[string]any{"last_status": outcome.status, "last_error": outcome.reason}
+			if scheduled {
+				updates["scheduled_status"], updates["scheduled_error"] = outcome.status, outcome.reason
+				updates["scheduled_lease_until"] = nil
+			}
+			return updates
+		}
+		updates := finishedState()
+		updates["last_run_at"], updates["run_token"], updates["run_until"] = started, "", nil
 		update := tx.Model(&models.CronJob{}).
 			Where("id = ? AND tenant_id = ? AND run_token = ?", job.ID, job.TenantID, job.RunToken).
-			Updates(map[string]any{
-				"last_run_at": started, "last_status": outcome.status, "last_error": outcome.reason,
-				"run_token": "", "run_until": nil,
-			})
+			Updates(updates)
 		if update.Error != nil {
 			return update.Error
 		}
@@ -419,7 +432,7 @@ func executeCronJob(ctx context.Context, job *models.CronJob, scheduled bool) er
 				outcome.status, outcome.reason = "failed", err.Error()
 				entry.Status, entry.Result = outcome.status, outcome.reason
 				if err := tx.Model(&models.CronJob{}).Where("id = ? AND tenant_id = ?", job.ID, job.TenantID).
-					UpdateColumns(map[string]any{"last_status": outcome.status, "last_error": outcome.reason}).Error; err != nil {
+					UpdateColumns(finishedState()).Error; err != nil {
 					return err
 				}
 			} else if err != nil {

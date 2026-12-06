@@ -489,6 +489,7 @@ msmp_agents_total 38
 | GET / PUT / DELETE | `/api/backup-policies/{id}` | 读取、更新或删除策略（admin） |
 | POST | `/api/backup-policies/{id}/run` | 按已保存的策略立即检查，返回该次运行记录（admin） |
 | GET | `/api/backup-policies/{id}/history` | 读取最近 30 次检查与报告（admin） |
+| GET / POST | `/api/backup-policies/{id}/drills` | 读取最近 30 条或添加恢复演练记录（admin） |
 | GET | `/api/alerts?source=backup&ack=false` | 筛选未认领、未恢复的备份告警（admin） |
 | GET | `/api/alerts/{id}/deliveries` | 查看该备份告警的异常和恢复通知投递结果（admin） |
 | GET | `/api/hosts/{uuid}/backup-probe?platform=pve&max_age_hours=24` | 读取虚拟机和容器的备份证据（admin） |
@@ -496,6 +497,19 @@ msmp_agents_total 38
 平台可取 `pve` 或 `vsphere`。时限为 1 至 8760 小时，默认 24。响应提供 `checked_at`、`source`、`warnings` 和 `items`。每个对象返回 `fresh`、`stale`、`missing` 或 `unknown`，有可识别证据时还提供 `last_backup_at` 与 `evidence`。平台连接或权限错误可能返回 502，超时返回 504。
 
 策略立即检查无需请求体。成功保存运行记录时返回 201，记录的 `status` 为 `success` 或 `error`，分别携带报告或失败原因。`trigger` 区分 `manual` 和 `scheduled`，较早的记录可能没有此字段。运行期间修改备份时限或删除策略会返回 409。手动检查更新策略的历史和健康概览，定时检查负责评估备份告警。
+
+策略查询附带 `schedule`，包括 `status`、关联任务和最近到期时间。状态可为 `unconfigured`、`paused`、`waiting`、`running`、`overdue`、`interrupted`、`failed` 或 `ready`。策略还可返回 `last_drill`，包含最近演练时间和结果。新增演练提交 `performed_at`（RFC3339）、`result`（`passed` 或 `failed`）和 `evidence`。
+
+## 主机分组和探测诊断
+
+| Method | Path | 说明 |
+|--------|------|------|
+| GET / POST | `/api/host-groups` | 本租户分组列表，管理员可创建 |
+| GET / PUT / DELETE | `/api/host-groups/{id}` | 本租户分组详情，管理员可编辑或删除 |
+| PUT | `/api/host-groups/assign` | 管理员提交 `host_ids` 和 `group_id`，分组 ID 为 `null` 时解除分组 |
+| GET | `/api/plugins/probe-diagnostics` | 当前节点的清单加载结果和节点目录指纹（admin） |
+
+`/api/hosts`、`/api/alerts`、`/api/alert-stats` 和 `/api/backup-policies` 支持可选的 `group_id`。传 `ungrouped` 查询未分组的主机及其数据。已有主机详情按租户授权。
 
 ## 定时任务（Cron）
 

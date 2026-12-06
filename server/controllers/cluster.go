@@ -176,9 +176,10 @@ func ClusterPingHandler(w http.ResponseWriter, r *http.Request, state *clusterin
 	state.RegisterNode(body.Address, body.NodeID)
 
 	resp := map[string]interface{}{
-		"leader": state.LeaderAddress(),
-		"mode":   state.Mode(),
-		"ts":     time.Now().Unix(),
+		"leader":               state.LeaderAddress(),
+		"mode":                 state.Mode(),
+		"ts":                   time.Now().Unix(),
+		"probe_catalog_digest": state.ProbeCatalogDigest(),
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(resp)

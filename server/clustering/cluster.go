@@ -2,7 +2,9 @@ package clustering
 
 import (
 	"bytes"
+	"encoding/hex"
 	"encoding/json"
+	"io"
 	"log"
 	"net/http"
 	"sort"
@@ -29,13 +31,26 @@ type NodeInfo struct {
 }
 
 type ClusterState struct {
-	mu           sync.RWMutex
-	myAddress    string
-	myNodeID     string
-	nodes        map[string]*NodeInfo
-	knownNodes   []string
-	initializing bool
-	managedNodes bool
+	mu            sync.RWMutex
+	myAddress     string
+	myNodeID      string
+	nodes         map[string]*NodeInfo
+	knownNodes    []string
+	initializing  bool
+	managedNodes  bool
+	catalogDigest string
+	peerCatalogs  map[string]catalogObservation
+}
+
+type catalogObservation struct {
+	Digest string
+	SeenAt time.Time
+}
+
+type ProbeCatalogNode struct {
+	Address string `json:"address"`
+	Digest  string `json:"digest,omitempty"`
+	Local   bool   `json:"local,omitempty"`
 }
 
 func NewClusterState(cfg *config.Config) *ClusterState {
@@ -49,10 +64,11 @@ func NewClusterState(cfg *config.Config) *ClusterState {
 		myAddress = trimSlash(cfg.Server.Addr)
 	}
 	cs := &ClusterState{
-		myAddress:  myAddress,
-		myNodeID:   nodeID,
-		nodes:      make(map[string]*NodeInfo),
-		knownNodes: normalizeNodes(cfg.Server.Nodes),
+		myAddress:    myAddress,
+		myNodeID:     nodeID,
+		nodes:        make(map[string]*NodeInfo),
+		peerCatalogs: make(map[string]catalogObservation),
+		knownNodes:   normalizeNodes(cfg.Server.Nodes),
 	}
 	// 将本机加入节点列表（如果不已经在列表中）
 	if !contains(cs.knownNodes, cs.myAddress) {
@@ -126,6 +142,11 @@ func (c *ClusterState) RefreshNodes(nodes []string) {
 	for addr := range c.nodes {
 		if !contains(c.knownNodes, addr) {
 			delete(c.nodes, addr)
+		}
+	}
+	for addr := range c.peerCatalogs {
+		if !contains(c.knownNodes, addr) {
+			delete(c.peerCatalogs, addr)
 		}
 	}
 }
@@ -317,8 +338,58 @@ func (c *ClusterState) pingNode(target string) {
 		log.Printf("[cluster] heartbeat to %s failed: %v", target, err)
 		return
 	}
-	resp.Body.Close()
+	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		log.Printf("[cluster] heartbeat to %s returned %d", target, resp.StatusCode)
+		return
 	}
+	var reply struct {
+		ProbeCatalogDigest string `json:"probe_catalog_digest"`
+	}
+	if json.NewDecoder(io.LimitReader(resp.Body, 4096)).Decode(&reply) == nil {
+		c.rememberCatalog(target, reply.ProbeCatalogDigest, time.Now())
+	}
+}
+
+func (c *ClusterState) SetProbeCatalogDigest(digest string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.catalogDigest = digest
+}
+
+func (c *ClusterState) ProbeCatalogDigest() string {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.catalogDigest
+}
+
+func (c *ClusterState) rememberCatalog(address, digest string, now time.Time) {
+	decoded, err := hex.DecodeString(digest)
+	if err != nil || len(decoded) != 32 {
+		digest = ""
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if contains(c.knownNodes, address) {
+		c.peerCatalogs[address] = catalogObservation{Digest: strings.ToLower(digest), SeenAt: now}
+	}
+}
+
+func (c *ClusterState) ProbeCatalogNodes(now time.Time) []ProbeCatalogNode {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	nodes := []ProbeCatalogNode{{Address: c.myAddress, Digest: c.catalogDigest, Local: true}}
+	peers := append([]string(nil), c.knownNodes...)
+	sort.Strings(peers)
+	for _, address := range peers {
+		if address == c.myAddress {
+			continue
+		}
+		node := ProbeCatalogNode{Address: address}
+		if seen := c.peerCatalogs[address]; now.Sub(seen.SeenAt) < deadThreshold {
+			node.Digest = seen.Digest
+		}
+		nodes = append(nodes, node)
+	}
+	return nodes
 }

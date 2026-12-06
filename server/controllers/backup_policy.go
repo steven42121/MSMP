@@ -134,11 +134,27 @@ func BackupPoliciesHandler(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
 		policies := make([]models.BackupPolicy, 0)
-		if err := conn.Where("tenant_id = ?", tenantID).Order("id DESC").Find(&policies).Error; err != nil {
+		query := conn.Where("tenant_id = ?", tenantID)
+		groupSQL, groupArgs, ok := hostGroupFilter(r)
+		if !ok {
+			cronError(w, http.StatusBadRequest, "主机分组无效")
+			return
+		}
+		if groupSQL != "" {
+			hosts := conn.Model(&models.Host{}).Select("id").Where("tenant_id = ?", tenantID).
+				Where(groupSQL, groupArgs...)
+			query = query.Where("host_id IN (?)", hosts)
+		}
+		if err := query.Order("id DESC").Find(&policies).Error; err != nil {
 			backupPolicyError(w, err)
 			return
 		}
-		writeJSON(w, http.StatusOK, policies)
+		views, err := backupPolicyViews(conn, tenantID, policies)
+		if err != nil {
+			backupPolicyError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, views)
 	case http.MethodPost:
 		input, err := decodeBackupPolicy(r)
 		if err != nil {
@@ -176,7 +192,7 @@ func BackupPolicyHandler(w http.ResponseWriter, r *http.Request) {
 	path := strings.TrimPrefix(r.URL.Path, "/api/backup-policies/")
 	idText, suffix, _ := strings.Cut(path, "/")
 	id, err := strconv.ParseUint(idText, 10, strconv.IntSize)
-	if err != nil || id == 0 || (suffix != "" && suffix != "history" && suffix != "run") {
+	if err != nil || id == 0 {
 		cronError(w, http.StatusNotFound, "备份策略不存在")
 		return
 	}
@@ -189,6 +205,13 @@ func BackupPolicyHandler(w http.ResponseWriter, r *http.Request) {
 	case "run":
 		backupPolicyRun(w, r, tenantID, uint(id))
 		return
+	case "drills":
+		backupRecoveryDrills(w, r, conn, tenantID, uint(id))
+		return
+	case "":
+	default:
+		backupPolicyError(w, gorm.ErrRecordNotFound)
+		return
 	}
 	resource := fmt.Sprintf("backup_policy:%d", id)
 	switch r.Method {
@@ -198,7 +221,12 @@ func BackupPolicyHandler(w http.ResponseWriter, r *http.Request) {
 			backupPolicyError(w, err)
 			return
 		}
-		writeJSON(w, http.StatusOK, policy)
+		views, err := backupPolicyViews(conn, tenantID, []models.BackupPolicy{policy})
+		if err != nil {
+			backupPolicyError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, views[0])
 	case http.MethodPut:
 		input, err := decodeBackupPolicy(r)
 		if err != nil {
@@ -248,6 +276,9 @@ func BackupPolicyHandler(w http.ResponseWriter, r *http.Request) {
 				return errBackupPolicyInUse
 			}
 			if err := tx.Where("tenant_id = ? AND policy_id = ?", tenantID, policy.ID).Delete(&models.BackupPolicyRun{}).Error; err != nil {
+				return err
+			}
+			if err := tx.Where("tenant_id = ? AND policy_id = ?", tenantID, policy.ID).Delete(&models.BackupRecoveryDrill{}).Error; err != nil {
 				return err
 			}
 			return tx.Delete(&policy).Error

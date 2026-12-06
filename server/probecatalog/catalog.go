@@ -4,6 +4,7 @@ package probecatalog
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"embed"
 	"encoding/json"
 	"errors"
@@ -50,45 +51,79 @@ var (
 // Load registers each valid JSON document independently. FS entries are read in
 // lexical order, so duplicate ID diagnostics are deterministic across nodes.
 func Load(reg *plugins.Registry, dir fs.FS) []error {
+	_, problems := LoadWithReport(reg, dir)
+	return problems
+}
+
+type ManifestResult struct {
+	File    string `json:"file"`
+	ID      string `json:"id,omitempty"`
+	Version int    `json:"version,omitempty"`
+	Digest  string `json:"digest,omitempty"`
+	Error   string `json:"error,omitempty"`
+}
+
+func LoadWithReport(reg *plugins.Registry, dir fs.FS) ([]ManifestResult, []error) {
 	files, err := fs.ReadDir(dir, ".")
 	if err != nil {
-		return []error{err}
+		return []ManifestResult{{Error: "无法读取清单目录"}}, []error{err}
 	}
+	results := make([]ManifestResult, 0)
 	var problems []error
 	for _, entry := range files {
 		if !entry.Type().IsRegular() || !strings.HasSuffix(entry.Name(), ".json") {
 			continue
 		}
-		if err := registerFile(reg, dir, entry.Name()); err != nil {
+		result, err := registerFile(reg, dir, entry.Name())
+		if err != nil {
 			problems = append(problems, fmt.Errorf("%s: %w", entry.Name(), err))
+			result.Error = err.Error()
+			var pathError *fs.PathError
+			if errors.As(err, &pathError) {
+				result.Error = "无法读取清单文件"
+			}
 		}
+		results = append(results, result)
 	}
-	return problems
+	return results, problems
 }
 
-func registerFile(reg *plugins.Registry, dir fs.FS, name string) error {
+func registerFile(reg *plugins.Registry, dir fs.FS, name string) (ManifestResult, error) {
+	result := ManifestResult{File: name}
 	file, err := dir.Open(name)
 	if err != nil {
-		return err
+		return result, err
 	}
 	defer file.Close()
 	const maxSize = 16 << 10
 	raw, err := io.ReadAll(io.LimitReader(file, maxSize+1))
 	if err != nil {
-		return err
+		return result, err
 	}
 	if len(raw) > maxSize {
-		return errors.New("manifest exceeds 16 KiB")
+		return result, errors.New("manifest exceeds 16 KiB")
 	}
 	var m manifest
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&m); err != nil {
-		return err
+		return result, err
 	}
 	if dec.Decode(&struct{}{}) != io.EOF {
-		return errors.New("expected one JSON object")
+		return result, errors.New("expected one JSON object")
 	}
+	if err := registerManifest(reg, m); err != nil {
+		return result, err
+	}
+	canonical, err := json.Marshal(m)
+	if err != nil {
+		return result, err
+	}
+	result.ID, result.Version, result.Digest = m.ID, m.Version, fmt.Sprintf("%x", sha256.Sum256(canonical))
+	return result, nil
+}
+
+func registerManifest(reg *plugins.Registry, m manifest) error {
 	if m.Version != 1 || !probeID.MatchString(m.ID) {
 		return errors.New("use version 1 and a lowercase probe ID of 1–16 letters, digits or hyphens starting with a letter")
 	}
