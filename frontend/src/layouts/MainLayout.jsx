@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { Suspense, useEffect, useState } from 'react';
 import { Layout, Menu, Button, Dropdown, Space, Grid, Drawer } from 'antd';
 import {
   DashboardOutlined,
@@ -18,12 +18,14 @@ import {
   ThunderboltOutlined,
   ClockCircleOutlined,
   AppstoreOutlined,
+  DatabaseOutlined,
   ClusterOutlined,
   SafetyOutlined,
 } from '@ant-design/icons';
 import { Outlet, useNavigate, useLocation } from 'react-router-dom';
 import { useAuthStore } from '../store/auth';
 import { useThemeStore } from '../store/theme';
+import { getPageNavigation, getVisibleNavigation } from '../utils/navigation';
 
 const { Header, Sider, Content } = Layout;
 
@@ -49,42 +51,36 @@ export default function MainLayout() {
     }
   }, [dark]);
 
-  // 页面标题动态化：精确匹配菜单项；详情子路径按前缀匹配
+  const { label: currentLabel, menuKey } = getPageNavigation(location.pathname);
+  const navCollapsed = !isMobile && collapsed;
+  const menuIcons = {
+    '/dashboard': <DashboardOutlined />,
+    '/hosts': <DesktopOutlined />,
+    '/monitor': <LineChartOutlined />,
+    '/tasks': <CodeOutlined />,
+    '/alerts': <AlertOutlined />,
+    '/alert-rules': <AlertOutlined />,
+    '/agent-tokens': <DesktopOutlined />,
+    '/ai-chat': <BulbOutlined />,
+    '/probes': <ThunderboltOutlined />,
+    '/backup-probes': <DatabaseOutlined />,
+    '/cron-jobs': <ClockCircleOutlined />,
+    '/plugins': <AppstoreOutlined />,
+    '/cluster-nodes': <ClusterOutlined />,
+    '/security': <SafetyOutlined />,
+    '/tenants': <TeamOutlined />,
+    '/users': <UserOutlined />,
+    '/audit-logs': <SettingOutlined />,
+    '/settings': <SettingOutlined />,
+  };
+  const menuItems = getVisibleNavigation(user).map(({ path, label }) => ({
+    key: path, label, icon: menuIcons[path],
+  }));
+
   useEffect(() => {
-    const exact = menuItems.find(m => m.key === location.pathname);
-    let label = exact?.label;
-    if (!label && location.pathname.startsWith('/hosts/')) {
-      label = location.pathname.endsWith('/assets') ? '资产清单' : '主机详情';
-    } else if (!label && location.pathname.startsWith('/tasks/')) {
-      label = '任务详情';
-    }
-    document.title = (label || 'MSMP') + ' - MSMP 运维管理平台';
-  }, [location.pathname]);
-
-
-
-
-
-
-  const menuItems = [
-    { key: '/dashboard', icon: <DashboardOutlined />, label: '仪表盘' },
-    { key: '/hosts', icon: <DesktopOutlined />, label: '主机管理' },
-    { key: '/monitor', icon: <LineChartOutlined />, label: '监控' },
-    { key: '/tasks', icon: <CodeOutlined />, label: '任务' },
-    { key: '/alerts', icon: <AlertOutlined />, label: '告警' },
-    { key: '/alert-rules', icon: <AlertOutlined />, label: '告警规则' },
-    { key: '/agent-tokens', icon: <DesktopOutlined />, label: 'Agent 接入' },
-    { key: '/ai-chat', icon: <BulbOutlined />, label: 'AI 助手' },
-    { key: '/probes', icon: <ThunderboltOutlined />, label: '可用性探测' },
-    { key: '/cron-jobs', icon: <ClockCircleOutlined />, label: '定时任务' },
-    { key: '/plugins', icon: <AppstoreOutlined />, label: '插件' },
-    { key: '/cluster-nodes', icon: <ClusterOutlined />, label: '集群节点' },
-    { key: '/security', icon: <SafetyOutlined />, label: '网络安全' },
-    { key: '/tenants', icon: <TeamOutlined />, label: '租户' },
-    { key: '/users', icon: <UserOutlined />, label: '用户' },
-    { key: '/audit-logs', icon: <SettingOutlined />, label: '审计日志' },
-    { key: '/settings', icon: <SettingOutlined />, label: '设置' },
-  ];
+    document.title = `${currentLabel} - MSMP 运维管理平台`;
+    setMobileOpen(false);
+  }, [currentLabel, location.pathname]);
 
   const userMenu = {
     items: [
@@ -100,18 +96,15 @@ export default function MainLayout() {
     },
   };
 
-  const currentLabel = menuItems.find(m => m.key === location.pathname)?.label || 'MSMP';
-
-
   const navContent = (
-    <>
+    <nav aria-label="主导航" style={{ display: 'flex', flexDirection: 'column', height: '100%', minHeight: 0 }}>
       <div style={{
-        height: 64, display: 'flex', alignItems: 'center', justifyContent: 'center',
+        height: 64, flexShrink: 0, display: 'flex', alignItems: 'center', justifyContent: 'center',
         borderBottom: dark ? '0.5px solid rgba(255,255,255,0.06)' : '0.5px solid rgba(0,0,0,0.05)',
-        padding: '0 20px',
+        padding: navCollapsed ? '0 12px' : '0 20px',
       }}>
         <div style={{
-          display: 'flex', alignItems: 'center', gap: 10, width: '100%',
+          display: 'flex', alignItems: 'center', justifyContent: navCollapsed ? 'center' : 'flex-start', gap: 10, width: '100%',
         }}>
           <div style={{
             width: 34, height: 34, borderRadius: 9, flexShrink: 0,
@@ -125,28 +118,31 @@ export default function MainLayout() {
           }}>
             <DesktopOutlined style={{ color: '#fff', fontSize: 16 }} />
           </div>
-          <span style={{
+          {!navCollapsed && <span style={{
             color: dark ? 'rgba(255,255,255,0.92)' : 'rgba(0,0,0,0.88)',
             fontSize: 17, fontWeight: 700, letterSpacing: 1.2,
           }}>
             MSMP
-          </span>
+          </span>}
         </div>
       </div>
-      <Menu
-        theme={dark ? 'dark' : 'light'}
-        mode="inline"
-        selectedKeys={[location.pathname]}
-        items={menuItems}
-        onClick={({ key }) => { navigate(key); setMobileOpen(false); }}
-        style={{
-          background: 'transparent',
-          border: 'none',
-          paddingTop: 4,
-          flex: 1,
-        }}
-      />
-    </>
+      <div style={{ flex: 1, minHeight: 0, overflowY: 'auto', overflowX: 'hidden' }}>
+        <Menu
+          theme={dark ? 'dark' : 'light'}
+          mode="inline"
+          inlineCollapsed={navCollapsed}
+          selectedKeys={menuKey ? [menuKey] : []}
+          items={menuItems}
+          onClick={({ key }) => { navigate(key); setMobileOpen(false); }}
+          style={{
+            background: 'transparent',
+            border: 'none',
+            paddingTop: 4,
+            flex: 1,
+          }}
+        />
+      </div>
+    </nav>
   );
 
   return (
@@ -209,6 +205,8 @@ export default function MainLayout() {
             {isMobile && (
               <Button
                 type="text"
+                aria-label="打开导航菜单"
+                aria-expanded={mobileOpen}
                 icon={<MenuOutlined style={{ fontSize: 18 }} />}
                 onClick={() => setMobileOpen(true)}
                 style={{
@@ -222,6 +220,8 @@ export default function MainLayout() {
             {!isMobile && (
               <Button
                 type="text"
+                aria-label={collapsed ? '展开侧栏' : '收起侧栏'}
+                aria-expanded={!collapsed}
                 icon={collapsed ? <MenuUnfoldOutlined /> : <MenuFoldOutlined />}
                 onClick={() => setCollapsed(!collapsed)}
                 style={{
@@ -249,6 +249,7 @@ export default function MainLayout() {
           <Space size={6}>
             <Button
               type="text"
+              aria-label={dark ? '切换浅色主题' : '切换深色主题'}
               icon={dark ? <BulbFilled /> : <BulbOutlined />}
               onClick={toggle}
               style={{
@@ -258,9 +259,12 @@ export default function MainLayout() {
                 height: 32,
               }}
             />
-            <Dropdown menu={userMenu} placement="bottomRight">
-              <Space
+            <Dropdown menu={userMenu} placement="bottomRight" trigger={['click']}>
+              <Button
+                type="text"
+                aria-label={`打开 ${user?.username || '用户'} 的账户菜单`}
                 style={{
+                  display: 'flex', alignItems: 'center', gap: 8, height: 'auto',
                   cursor: 'pointer', padding: isMobile ? '2px 6px 2px 4px' : '3px 8px 3px 4px',
                   borderRadius: 10,
                   border: dark ? '0.5px solid rgba(255,255,255,0.1)' : '0.5px solid rgba(0,0,0,0.08)',
@@ -300,7 +304,7 @@ export default function MainLayout() {
                     {user?.username}
                   </span>
                 )}
-              </Space>
+              </Button>
             </Dropdown>
           </Space>
         </Header>
@@ -324,13 +328,23 @@ export default function MainLayout() {
             : '0 2px 16px rgba(0,0,0,0.06), 0 8px 40px rgba(0,0,0,0.06), inset 0 0.5px 0 rgba(255,255,255,0.8)',
           transition: 'all 0.3s cubic-bezier(0.4,0,0.2,1)',
         }}>
-          <Outlet />
+          <Suspense fallback={
+            <div role="status" aria-live="polite" aria-label="正在加载页面" style={{ padding: '40px 8px' }}>
+              <div className="route-skeleton route-skeleton-title" />
+              <div className="route-skeleton" style={{ width: '62%' }} />
+              <div className="route-skeleton" style={{ width: '88%' }} />
+              <div className="route-skeleton" style={{ width: '74%' }} />
+            </div>
+          }>
+            <Outlet />
+          </Suspense>
         </Content>
       </Layout>
 
       {/* Mobile Drawer */}
       <Drawer
-        open={mobileOpen}
+        title="导航菜单"
+        open={isMobile && mobileOpen}
         onClose={() => setMobileOpen(false)}
         placement="left"
         width={260}
@@ -345,7 +359,6 @@ export default function MainLayout() {
           backdropFilter: 'saturate(180%) blur(20px)',
           WebkitBackdropFilter: 'saturate(180%) blur(20px)',
         }}
-        closeIcon={null}
       >
         {navContent}
       </Drawer>

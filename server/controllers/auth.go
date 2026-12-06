@@ -20,10 +20,10 @@ type LoginRequest struct {
 }
 
 type LoginResponse struct {
-	Token              string       `json:"token"`
-	User               UserInfo     `json:"user"`
-	ExpireAt           time.Time    `json:"expire_at"`
-	MustChangePassword bool         `json:"must_change_password,omitempty"`
+	Token              string    `json:"token"`
+	User               UserInfo  `json:"user"`
+	ExpireAt           time.Time `json:"expire_at"`
+	MustChangePassword bool      `json:"must_change_password,omitempty"`
 }
 
 type UserInfo struct {
@@ -124,10 +124,16 @@ func LoginHandler(w http.ResponseWriter, r *http.Request) {
 }
 
 func RefreshTokenHandler(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
 	// 需要有效 JWT 才能刷新
-	userID := r.Context().Value(ContextUserID).(uint)
-	tenantID := getTenantID(r)
-	role := r.Context().Value(ContextUserRole).(string)
+	userID := getUserID(r)
+	if userID == 0 {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+		return
+	}
 
 	var user models.User
 	if err := db.DB.First(&user, userID).Error; err != nil {
@@ -138,15 +144,19 @@ func RefreshTokenHandler(w http.ResponseWriter, r *http.Request) {
 	expireAt := time.Now().Add(time.Duration(config.C.JWT.ExpireHour) * time.Hour)
 	claims := jwt.MapClaims{
 		"user_id":   user.ID,
-		"tenant_id": tenantID,
+		"tenant_id": user.TenantID,
 		"username":  user.Username,
-		"role":      role,
+		"role":      user.Role,
 		"exp":       expireAt.Unix(),
 		"iat":       time.Now().Unix(),
 	}
 
 	token := jwt.NewWithClaims(jwt.SigningMethodHS256, claims)
-	tokenStr, _ := token.SignedString([]byte(config.C.JWT.Secret))
+	tokenStr, err := token.SignedString([]byte(config.C.JWT.Secret))
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to generate token"})
+		return
+	}
 
 	writeJSON(w, http.StatusOK, LoginResponse{
 		Token: tokenStr,
@@ -155,9 +165,10 @@ func RefreshTokenHandler(w http.ResponseWriter, r *http.Request) {
 			Username: user.Username,
 			Email:    user.Email,
 			Role:     user.Role,
-			TenantID: tenantID,
+			TenantID: user.TenantID,
 		},
-		ExpireAt: expireAt,
+		ExpireAt:           expireAt,
+		MustChangePassword: user.MustChangePassword,
 	})
 }
 

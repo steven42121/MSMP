@@ -1,8 +1,10 @@
-import React, { useEffect, useState, useCallback } from 'react';
-import { Table, Card, Tag, Space, Select, Button, Input, InputNumber, Popconfirm, message, Typography, Modal, Row, Col, Statistic } from 'antd';
-import { ReloadOutlined, AlertOutlined, SearchOutlined, BellOutlined, PauseOutlined, RobotOutlined, FireOutlined, WarningOutlined, InfoCircleOutlined } from '@ant-design/icons';
+import React, { useEffect, useState, useCallback, useRef } from 'react';
+import { Alert, Table, Card, Tag, Space, Select, Button, InputNumber, Popconfirm, message, Typography, Modal, Row, Col, Statistic } from 'antd';
+import { ReloadOutlined, AlertOutlined, BellOutlined, PauseOutlined, RobotOutlined, FireOutlined, WarningOutlined, InfoCircleOutlined } from '@ant-design/icons';
+import { Link, useSearchParams } from 'react-router-dom';
 import dayjs from 'dayjs';
 import client from '../api/client';
+import { useAuthStore } from '../store/auth';
 
 const { Text } = Typography;
 
@@ -12,35 +14,100 @@ const levelColor = {
   info: 'blue',
 };
 
-const typeLabel = { alert: '告警', error: '错误', offline: '离线' };
+const typeLabel = { alert: '告警', error: '错误', offline: '离线', backup: '备份异常' };
+
+const deliveryStates = {
+  pending: ['待投递', 'processing'],
+  sent: ['已发送', 'success'],
+  failed: ['失败', 'error'],
+  skipped: ['已跳过', 'default'],
+};
+
+function BackupDeliveries({ alert, onClose }) {
+  const [data, setData] = useState([]);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState('');
+  const request = useRef(null);
+
+  const load = useCallback(async () => {
+    request.current?.abort();
+    const controller = new AbortController();
+    request.current = controller;
+    setLoading(true);
+    setError('');
+    try {
+      const deliveries = await client.request('GET', `/alerts/${alert.id}/deliveries`, { signal: controller.signal });
+      if (!controller.signal.aborted) setData(deliveries || []);
+    } catch (e) {
+      if (!controller.signal.aborted) setError(e.response?.data?.error || '无法加载投递记录，请刷新重试');
+    } finally {
+      if (!controller.signal.aborted) setLoading(false);
+    }
+  }, [alert.id]);
+
+  useEffect(() => {
+    load();
+    return () => request.current?.abort();
+  }, [load]);
+
+  const columns = [
+    { title: '渠道', dataIndex: 'channel_name' },
+    { title: '事件', dataIndex: 'recovered', render: (recovered) => recovered ? '恢复' : '异常' },
+    { title: '状态', dataIndex: 'state', render: (state) => {
+      const [label, color] = deliveryStates[state] || ['未知', 'default'];
+      return <Tag color={color}>{label}</Tag>;
+    } },
+    { title: '尝试次数', dataIndex: 'attempts' },
+    { title: '结束时间', dataIndex: 'finished_at', render: (at) => at ? dayjs(at).format('YYYY-MM-DD HH:mm:ss') : '—' },
+  ];
+
+  return (
+    <Modal title={`告警 #${alert.id} 的通知投递`} open onCancel={onClose} width={700}
+      footer={<Button icon={<ReloadOutlined />} onClick={load} loading={loading}>刷新</Button>}>
+      {error && <Alert type="error" message={error} showIcon style={{ marginBottom: 12 }} />}
+      <Table columns={columns} dataSource={data} rowKey="id" size="small" loading={loading}
+        scroll={{ x: 440 }} pagination={false} locale={{ emptyText: '暂无投递记录' }} />
+    </Modal>
+  );
+}
 
 export default function Alerts() {
+  const isAdmin = useAuthStore((state) => state.user?.role === 'admin');
+  const [params, setParams] = useSearchParams();
+  const source = isAdmin && params.get('source') === 'backup' ? 'backup' : '';
+  const ackParam = params.get('ack');
+  const ack = ackParam === 'true' || ackParam === 'false' ? ackParam : '';
   const [data, setData] = useState([]);
   const [hosts, setHosts] = useState([]);
   const [loading, setLoading] = useState(false);
+  const [loadError, setLoadError] = useState('');
   const [total, setTotal] = useState(0);
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(20);
   const [level, setLevel] = useState('');
   const [hostID, setHostID] = useState('');
-  const [ack, setAck] = useState('');
+  const request = useRef(null);
   const [analyzing, setAnalyzing] = useState(null);
   const [analysisResult, setAnalysisResult] = useState(null);
   const [analysisVisible, setAnalysisVisible] = useState(false);
   const [stats, setStats] = useState(null);
-  const [statsLoading, setStatsLoading] = useState(false);
-  const [silenceTarget, setSilenceTarget] = useState(null);
   const [silenceMinutes, setSilenceMinutes] = useState(60);
+  const [deliveryAlert, setDeliveryAlert] = useState(null);
+
+  const setFilter = (key, value) => {
+    const next = new URLSearchParams(params);
+    if (value) next.set(key, value);
+    else next.delete(key);
+    setPage(1);
+    setParams(next);
+  };
 
   const loadStats = useCallback(async () => {
-    setStatsLoading(true);
     try {
       const resp = await client.get()('/alert-stats');
       setStats(resp);
     } catch (e) {
       setStats(null);
-    } finally {
-      setStatsLoading(false);
     }
   }, []);
 
@@ -68,24 +135,37 @@ export default function Alerts() {
   };
 
   const load = useCallback(async () => {
+    request.current?.abort();
+    const controller = new AbortController();
+    request.current = controller;
     setLoading(true);
     try {
-      const resp = await client.get()('/alerts', { params: { page, page_size: pageSize, level, host_id: hostID, ack } });
+      const resp = await client.request('GET', '/alerts', {
+        params: { page, page_size: pageSize, level, host_id: hostID, ack, source },
+        signal: controller.signal,
+      });
+      if (controller.signal.aborted) return;
       setData(resp.data || []);
       setTotal(resp.total || 0);
+      setLoadError('');
     } catch (e) {
+      if (controller.signal.aborted) return;
       setData([]);
+      setTotal(0);
+      setLoadError(e.response?.data?.error || '无法加载告警，请刷新重试');
     } finally {
-      setLoading(false);
+      if (!controller.signal.aborted) setLoading(false);
     }
-  }, [page, pageSize, level, hostID, ack]);
+  }, [page, pageSize, level, hostID, ack, source]);
 
   useEffect(() => { loadHosts(); }, []);
-  useEffect(() => { load(); }, [load]);
-
   useEffect(() => {
+    load();
     const timer = setInterval(load, 30000);
-    return () => clearInterval(timer);
+    return () => {
+      request.current?.abort();
+      clearInterval(timer);
+    };
   }, [load]);
 
   const hostMap = {};
@@ -96,7 +176,10 @@ export default function Alerts() {
       await client.post()(`/alerts/${id}/ack`);
       message.success('已确认');
       load();
-    } catch (e) {}
+      loadStats();
+    } catch (e) {
+      message.error(e.response?.data?.error || '确认告警失败，请重试');
+    }
   };
 
   const handleSilence = async (id, minutes) => {
@@ -138,12 +221,24 @@ export default function Alerts() {
     },
     {
       title: '消息', dataIndex: 'message', key: 'message',
-      render: (v) => <Text style={{ maxWidth: 360, display: 'block', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{v || '-'}</Text>,
+      render: (v) => (
+        <Text ellipsis={{ tooltip: v }} style={{ maxWidth: 360, display: 'block' }}>{v || '-'}</Text>
+      ),
     },
     {
       title: '状态', dataIndex: 'acknowledged', key: 'acknowledged', width: 100,
       render: (v, r) => {
-        if (v) return <Tag color="green" style={{ borderRadius: 4, padding: '2px 8px' }}>已确认</Tag>;
+        if (r.resolved_at) {
+          return <Tag color="green" title={`恢复于 ${dayjs(r.resolved_at).format('YYYY-MM-DD HH:mm:ss')}`}>已恢复</Tag>;
+        }
+        if (v) {
+          if (r.type === 'backup') {
+            const operator = r.acknowledged_by ? `用户 #${r.acknowledged_by}` : '';
+            const time = r.acknowledged_at ? dayjs(r.acknowledged_at).format('YYYY-MM-DD HH:mm:ss') : '';
+            return <Tag color="blue" title={[operator, time].filter(Boolean).join(' · ')}>已认领</Tag>;
+          }
+          return <Tag color="green" style={{ borderRadius: 4, padding: '2px 8px' }}>已确认</Tag>;
+        }
         if (r.silenced_until) return <Tag color="orange" style={{ borderRadius: 4, padding: '2px 8px' }}>静音中</Tag>;
         return <Tag color="red" style={{ borderRadius: 4, padding: '2px 8px' }}>未处理</Tag>;
       },
@@ -161,35 +256,46 @@ export default function Alerts() {
       title: '操作', key: 'action', width: 120,
       render: (_, r) => (
         <Space size={4} wrap>
-          {!r.acknowledged && (
-            <Popconfirm title="确认该告警？" onConfirm={() => handleAck(r.id)}>
-              <Button type="link" size="small" icon={<AlertOutlined />}>确认</Button>
+          {!r.acknowledged && !r.resolved_at && (
+            <Popconfirm title={r.type === 'backup' ? '认领该备份事件？' : '确认该告警？'} onConfirm={() => handleAck(r.id)}>
+              <Button type="link" size="small" icon={<AlertOutlined />}>{r.type === 'backup' ? '认领' : '确认'}</Button>
             </Popconfirm>
           )}
-          <Popconfirm
-            title={
-              <Space direction="vertical" size={6}>
-                <span>静音多少分钟？</span>
-                <InputNumber min={1} max={525600} value={silenceMinutes}
-                  onChange={(v) => setSilenceMinutes(v || 60)}
-                  style={{ width: 100 }} addonAfter="分钟" />
-              </Space>
-            }
-            icon={null}
-            onConfirm={() => handleSilence(r.id, silenceMinutes)}
-          >
-            <Button type="link" size="small" icon={<PauseOutlined />}
-              onClick={() => setSilenceMinutes(60)}>静音</Button>
-          </Popconfirm>
-          <Button
-            type="link"
-            size="small"
-            icon={<RobotOutlined />}
-            loading={analyzing === r.id}
-            onClick={() => handleAnalyze(r.id, r.host_id)}
-          >
-            AI 分析
-          </Button>
+          {r.type === 'backup' ? (
+            isAdmin && (
+              <>
+                {r.backup_policy_id && <Link to={`/backup-probes?policy=${r.backup_policy_id}`}>查看备份</Link>}
+                <Button type="link" size="small" onClick={() => setDeliveryAlert(r)}>通知投递</Button>
+              </>
+            )
+          ) : (
+            <>
+              <Popconfirm
+                title={
+                  <Space direction="vertical" size={6}>
+                    <span>静音多少分钟？</span>
+                    <InputNumber min={1} max={525600} value={silenceMinutes}
+                      onChange={(v) => setSilenceMinutes(v || 60)}
+                      style={{ width: 100 }} addonAfter="分钟" />
+                  </Space>
+                }
+                icon={null}
+                onConfirm={() => handleSilence(r.id, silenceMinutes)}
+              >
+                <Button type="link" size="small" icon={<PauseOutlined />}
+                  onClick={() => setSilenceMinutes(60)}>静音</Button>
+              </Popconfirm>
+              <Button
+                type="link"
+                size="small"
+                icon={<RobotOutlined />}
+                loading={analyzing === r.id}
+                onClick={() => handleAnalyze(r.id, r.host_id)}
+              >
+                AI 分析
+              </Button>
+            </>
+          )}
         </Space>
       ),
     },
@@ -198,7 +304,7 @@ export default function Alerts() {
   return (
     <div>
       {/* 告警统计面板 */}
-      {stats && (
+      {stats && !source && (
         <Row gutter={[16, 16]} style={{ marginBottom: 16 }}>
           <Col xs={12} sm={8} md={6}>
             <Card className="liquid-glass" style={{ borderRadius: 12, border: 'none' }}>
@@ -245,6 +351,17 @@ export default function Alerts() {
 
       <Card className="liquid-glass" style={{ marginBottom: 16, borderRadius: 16, border: 'none' }}>
         <Space wrap size={12} className="filter-bar">
+          {isAdmin && (
+            <Select
+              aria-label="告警来源"
+              placeholder="全部来源"
+              allowClear
+              style={{ width: 140 }}
+              value={source || undefined}
+              onChange={(value) => setFilter('source', value)}
+              options={[{ value: 'backup', label: '备份探测' }]}
+            />
+          )}
           <Select
             placeholder="级别筛选"
             allowClear
@@ -268,11 +385,12 @@ export default function Alerts() {
             options={hosts.map((h) => ({ value: String(h.id), label: `${h.hostname} (${h.ip})` }))}
           />
           <Select
+            aria-label="处理状态"
             placeholder="处理状态"
             allowClear
             style={{ width: 130 }}
             value={ack || undefined}
-            onChange={(v) => { setAck(v || ''); setPage(1); }}
+            onChange={(value) => setFilter('ack', value)}
             options={[
               { value: 'false', label: '未处理' },
               { value: 'true', label: '已确认' },
@@ -281,6 +399,8 @@ export default function Alerts() {
           <Button icon={<ReloadOutlined />} onClick={load} loading={loading}>刷新</Button>
         </Space>
       </Card>
+
+      {loadError && <Alert type="error" message={loadError} showIcon style={{ marginBottom: 16 }} />}
 
       <Card className="liquid-glass" style={{ borderRadius: 16, border: 'none' }}>
         <Table
@@ -302,6 +422,8 @@ export default function Alerts() {
           locale={{ emptyText: <Text type="secondary">暂无告警数据</Text> }}
         />
       </Card>
+
+      {deliveryAlert && <BackupDeliveries alert={deliveryAlert} onClose={() => setDeliveryAlert(null)} />}
 
       <Modal
         title={<Space><RobotOutlined style={{ color: '#667eea' }} /><span>AI 根因分析</span></Space>}

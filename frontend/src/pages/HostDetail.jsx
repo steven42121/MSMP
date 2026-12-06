@@ -1,10 +1,11 @@
-import React, { useEffect, useState } from 'react';
-import { useParams, useNavigate } from 'react-router-dom';
-import { Descriptions, Card, Spin, Tabs, Table, Tag, Button, Space, Input, Form, Popconfirm, message, Modal, Select, InputNumber, Typography, Switch } from 'antd';
+import React, { useEffect, useRef, useState } from 'react';
+import { Link, useParams, useNavigate } from 'react-router-dom';
+import { Alert, Descriptions, Card, Spin, Tabs, Table, Tag, Button, Space, Input, Form, Popconfirm, message, Modal, Select, InputNumber, Typography, Switch } from 'antd';
 import { PlusOutlined, CodeOutlined, ReloadOutlined } from '@ant-design/icons';
 import ReactECharts from 'echarts-for-react';
 import dayjs from 'dayjs';
 import client from '../api/client';
+import { useAuthStore } from '../store/auth';
 import { formatBytes } from '../utils/format';
 import WebSSHTerminal from '../components/WebSSHTerminal';
 import FileManager from '../components/FileManager';
@@ -36,9 +37,15 @@ function SectionTable({ title, count, unit = '个', empty, dataSource, rowKey, c
   );
 }
 
+function LoadFailure({ error, onRetry }) {
+  if (!error) return null;
+  return <Alert type="error" showIcon message={error} action={<Button size="small" onClick={onRetry}>重试</Button>} />;
+}
+
 export default function HostDetail() {
   const { uuid } = useParams();
   const navigate = useNavigate();
+  const canCheckBackups = useAuthStore(state => state.user?.role === 'admin');
   const [host, setHost] = useState(null);
   const [metrics, setMetrics] = useState([]);
   const [tags, setTags] = useState([]);
@@ -48,6 +55,9 @@ export default function HostDetail() {
   const [channelModal, setChannelModal] = useState(false);
   const [channelForm] = Form.useForm();
   const [loading, setLoading] = useState(true);
+  const [loadErrors, setLoadErrors] = useState({});
+  const [sectionLoading, setSectionLoading] = useState({});
+  const currentUUID = useRef(uuid);
   const [activeKey, setActiveKey] = useState('info');
   const [tagForm] = Form.useForm();
   const [sshOpen, setSshOpen] = useState(false);
@@ -72,53 +82,86 @@ export default function HostDetail() {
   const [snapshotLoading, setSnapshotLoading] = useState(false);
   const [snapshotName, setSnapshotName] = useState('');
 
+  const clearHostData = () => {
+    setHost(null);
+    setMetrics([]);
+    setTags([]);
+    setEvents([]);
+    setAssets([]);
+    setChannels([]);
+    setVSphereVMs([]);
+    setVSphereDatastores([]);
+    setVSphereNetworks([]);
+    setPVENetworks([]);
+    setPVEClusterNodes([]);
+    setPVEClusterSummary(null);
+    setPVEGuests([]);
+    setPVEStorages([]);
+    setPVEBackups([]);
+    setLoadErrors({});
+    setSectionLoading({});
+  };
+
+  const setLoadError = (section, error) => {
+    setLoadErrors((current) => ({
+      ...current,
+      [section]: error?.response?.data?.error || '加载失败，请刷新重试。',
+    }));
+  };
+
+  const clearLoadError = (section) => {
+    setLoadErrors((current) => {
+      if (!current[section]) return current;
+      const next = { ...current };
+      delete next[section];
+      return next;
+    });
+  };
+
   const loadHost = async () => {
+    const requestUUID = uuid;
+    setLoading(true);
     try {
-      const resp = await client.get()(`/hosts/${uuid}`);
+      const resp = await client.get()(`/hosts/${requestUUID}`);
+      if (currentUUID.current !== requestUUID) return;
       setHost(resp);
+      clearLoadError('host');
     } catch (e) {
+      if (currentUUID.current !== requestUUID) return;
       setHost(null);
+      setLoadError('host', e);
     } finally {
-      setLoading(false);
+      if (currentUUID.current === requestUUID) setLoading(false);
     }
   };
 
-  const loadMetrics = async () => {
+  const loadSection = async (section, path, setter, params) => {
+    const requestUUID = uuid;
+    setSectionLoading((current) => ({ ...current, [section]: true }));
     try {
-      const resp = await client.get()(`/hosts/${uuid}/metrics`, { params: { limit: 120 } });
-      setMetrics(Array.isArray(resp) ? resp : resp.data || []);
-    } catch (e) {}
+      const resp = await client.get()(path(requestUUID), params);
+      if (currentUUID.current !== requestUUID) return;
+      setter(Array.isArray(resp) ? resp : resp.data || []);
+      clearLoadError(section);
+    } catch (e) {
+      if (currentUUID.current === requestUUID) setLoadError(section, e);
+    } finally {
+      if (currentUUID.current === requestUUID) setSectionLoading((current) => ({ ...current, [section]: false }));
+    }
   };
 
-  const loadTags = async () => {
-    try {
-      const resp = await client.get()(`/hosts/${uuid}/tags`);
-      setTags(Array.isArray(resp) ? resp : resp.data || []);
-    } catch (e) {}
-  };
+  const loadMetrics = () => loadSection('metrics', (id) => `/hosts/${id}/metrics`, setMetrics, { params: { limit: 120 } });
+  const loadTags = () => loadSection('tags', (id) => `/hosts/${id}/tags`, setTags);
+  const loadEvents = () => loadSection('events', (id) => `/hosts/${id}/events`, setEvents);
+  const loadAssets = () => loadSection('assets', (id) => `/hosts/${id}/assets`, setAssets);
+  const loadChannels = () => loadSection('channels', (id) => `/hosts/${id}/channels`, setChannels);
 
-  const loadEvents = async () => {
-    try {
-      const resp = await client.get()(`/hosts/${uuid}/events`);
-      setEvents(Array.isArray(resp) ? resp : resp.data || []);
-    } catch (e) {}
-  };
-
-  const loadAssets = async () => {
-    try {
-      const resp = await client.get()(`/hosts/${uuid}/assets`);
-      setAssets(Array.isArray(resp) ? resp : resp.data || []);
-    } catch (e) {}
-  };
-
-  const loadChannels = async () => {
-    try {
-      const resp = await client.get()(`/hosts/${uuid}/channels`);
-      setChannels(Array.isArray(resp) ? resp : resp.data || []);
-    } catch (e) {}
-  };
-
-  useEffect(() => { loadHost(); loadAssets(); }, [uuid]);
+  useEffect(() => {
+    currentUUID.current = uuid;
+    clearHostData();
+    setLoading(true);
+    loadHost();
+  }, [uuid]);
 
   // 切换到监控/资产/事件标签时自动加载
   useEffect(() => {
@@ -197,20 +240,28 @@ export default function HostDetail() {
   };
 
   const loadVSphere = async () => {
+    const requestUUID = uuid;
     setVSphereLoading(true);
     try {
       const [vmsRes, dsRes, netRes] = await Promise.all([
-        client.get()(`/hosts/${uuid}/vsphere/vms`),
-        client.get()(`/hosts/${uuid}/vsphere/datastores`),
-        client.get()(`/hosts/${uuid}/vsphere/networks`),
+        client.get()(`/hosts/${requestUUID}/vsphere/vms`),
+        client.get()(`/hosts/${requestUUID}/vsphere/datastores`),
+        client.get()(`/hosts/${requestUUID}/vsphere/networks`),
       ]);
+      if (currentUUID.current !== requestUUID) return;
       setVSphereVMs(vmsRes.vms || []);
       setVSphereDatastores(dsRes.datastores || []);
       setVSphereNetworks(netRes.networks || []);
+      clearLoadError('vsphere');
     } catch (e) {
+      if (currentUUID.current !== requestUUID) return;
+      setVSphereVMs([]);
+      setVSphereDatastores([]);
+      setVSphereNetworks([]);
+      setLoadError('vsphere', e);
       message.error('加载 vSphere 数据失败');
     } finally {
-      setVSphereLoading(false);
+      if (currentUUID.current === requestUUID) setVSphereLoading(false);
     }
   };
 
@@ -225,15 +276,17 @@ export default function HostDetail() {
   };
 
   const loadPVE = async () => {
+    const requestUUID = uuid;
     setPVELoading(true);
     try {
       const [guestRes, stRes, backupRes, netRes, clusterRes] = await Promise.all([
-        client.get()(`/hosts/${uuid}/pve/guests`),
-        client.get()(`/hosts/${uuid}/pve/storage`),
-        client.get()(`/hosts/${uuid}/pve/backups`),
-        client.get()(`/hosts/${uuid}/pve/networks`),
-        client.get()(`/hosts/${uuid}/pve/cluster`),
+        client.get()(`/hosts/${requestUUID}/pve/guests`),
+        client.get()(`/hosts/${requestUUID}/pve/storage`),
+        client.get()(`/hosts/${requestUUID}/pve/backups`),
+        client.get()(`/hosts/${requestUUID}/pve/networks`),
+        client.get()(`/hosts/${requestUUID}/pve/cluster`),
       ]);
+      if (currentUUID.current !== requestUUID) return;
       setPVEGuests(guestRes.guests || []);
       setPVEStorages(stRes.storages || []);
       setPVEBackups(backupRes.jobs || []);
@@ -242,10 +295,19 @@ export default function HostDetail() {
       setPVEClusterNodes(res.filter((r) => r.type === 'node'));
       const cluster = res.find((r) => r.type === 'cluster');
       setPVEClusterSummary(cluster || null);
+      clearLoadError('pve');
     } catch (e) {
+      if (currentUUID.current !== requestUUID) return;
+      setPVEGuests([]);
+      setPVEStorages([]);
+      setPVEBackups([]);
+      setPVENetworks([]);
+      setPVEClusterNodes([]);
+      setPVEClusterSummary(null);
+      setLoadError('pve', e);
       message.error('加载 Proxmox VE 数据失败');
     } finally {
-      setPVELoading(false);
+      if (currentUUID.current === requestUUID) setPVELoading(false);
     }
   };
 
@@ -381,8 +443,11 @@ export default function HostDetail() {
     }
   };
 
-  if (loading) return <Spin size="large" style={{ display: 'block', margin: '100px auto' }} />;
-  if (!host) return <div>主机不存在</div>;
+  if (loading) return <Spin size="large" tip="正在加载主机信息…" style={{ display: 'block', margin: '100px auto' }} />;
+  if (!host) return <div style={{ maxWidth: 560, margin: '80px auto' }}>
+    <Alert type={loadErrors.host ? 'error' : 'warning'} showIcon message={loadErrors.host || '未找到这台主机'}
+      action={<Space><Button size="small" onClick={loadHost}>重试</Button><Button size="small" onClick={() => navigate('/hosts')}>返回主机列表</Button></Space>} />
+  </div>;
 
   const latestAsset = assets[0];
   let hostDetail = null;
@@ -453,16 +518,17 @@ export default function HostDetail() {
     {
       key: 'metrics',
       label: '监控',
-      children: metrics.length === 0 ? (
-        <Button onClick={loadMetrics}>加载监控数据</Button>
-      ) : (
+      children: <Spin spinning={sectionLoading.metrics}>
         <Space direction="vertical" style={{ width: '100%' }} size={16}>
-          <Button onClick={loadMetrics}>刷新</Button>
-          <ReactECharts option={buildOption('CPU 使用率', metrics, 'cpu_percent', '%')} style={{ height: 280 }} />
-          <ReactECharts option={buildOption('内存使用率', metrics, 'mem_percent', '%')} style={{ height: 280 }} />
-          <ReactECharts option={buildOption('系统负载', metrics, 'load1', '')} style={{ height: 280 }} />
+          <Button onClick={loadMetrics}>{metrics.length ? '刷新' : '加载监控数据'}</Button>
+          <LoadFailure error={loadErrors.metrics} onRetry={loadMetrics} />
+          {metrics.length === 0 ? <Typography.Text type="secondary">暂无监控数据</Typography.Text> : <>
+            <ReactECharts option={buildOption('CPU 使用率', metrics, 'cpu_percent', '%')} style={{ height: 280 }} />
+            <ReactECharts option={buildOption('内存使用率', metrics, 'mem_percent', '%')} style={{ height: 280 }} />
+            <ReactECharts option={buildOption('系统负载', metrics, 'load1', '')} style={{ height: 280 }} />
+          </>}
         </Space>
-      ),
+      </Spin>,
     },
     {
       key: 'tags',
@@ -483,7 +549,10 @@ export default function HostDetail() {
               <Button onClick={loadTags}>刷新</Button>
             </Form.Item>
           </Form>
-          <Table columns={tagColumns} dataSource={tags} rowKey="id" size="small" pagination={false} />
+          <LoadFailure error={loadErrors.tags} onRetry={loadTags} />
+          <Spin spinning={sectionLoading.tags}>
+            {tags.length ? <Table columns={tagColumns} dataSource={tags} rowKey="id" size="small" pagination={false} /> : <Typography.Text type="secondary">暂无标签</Typography.Text>}
+          </Spin>
         </Space>
       ),
     },
@@ -536,7 +605,8 @@ export default function HostDetail() {
         return (
           <Space direction="vertical" style={{ width: '100%' }} size={16}>
             <Button onClick={loadAssets}>刷新资产快照</Button>
-            {assets.length === 0 ? (
+            <LoadFailure error={loadErrors.assets} onRetry={loadAssets} />
+            <Spin spinning={sectionLoading.assets}>{assets.length === 0 ? (
               <span>暂无资产快照</span>
             ) : (
               <>
@@ -557,7 +627,7 @@ export default function HostDetail() {
                   <Table title="进程（前 50）" columns={procCols} dataSource={detail.processes} rowKey="pid" size="small" pagination={{ pageSize: 10 }} />
                 )}
               </>
-            )}
+            )}</Spin>
           </Space>
         );
       })(),
@@ -571,7 +641,8 @@ export default function HostDetail() {
             <Button type="primary" icon={<PlusOutlined />} onClick={() => setChannelModal(true)}>添加渠道</Button>
             <Button onClick={loadChannels}>刷新</Button>
           </Space>
-          {channels.length === 0 ? (
+          <LoadFailure error={loadErrors.channels} onRetry={loadChannels} />
+          <Spin spinning={sectionLoading.channels}>{channels.length === 0 ? (
               <Typography.Text type="secondary">
                 暂无采集渠道。当主机无法安装 Agent 时，可配置 SSH / Windows Admin Center / 宝塔面板 / Prometheus / SNMP / WinRM / vSphere / Proxmox VE 渠道远程采集指标。
               </Typography.Text>
@@ -610,7 +681,7 @@ export default function HostDetail() {
                 },
               ]}
             />
-          )}
+          )}</Spin>
         </Space>
       ),
     },
@@ -620,7 +691,10 @@ export default function HostDetail() {
       children: (
         <Space direction="vertical" style={{ width: '100%' }} size={16}>
           <Button onClick={loadEvents}>加载事件</Button>
-          <Table columns={eventColumns} dataSource={events} rowKey="id" size="small" pagination={{ pageSize: 20 }} />
+          <LoadFailure error={loadErrors.events} onRetry={loadEvents} />
+          <Spin spinning={sectionLoading.events}>
+            {events.length ? <Table columns={eventColumns} dataSource={events} rowKey="id" size="small" pagination={{ pageSize: 20 }} /> : <Typography.Text type="secondary">暂无事件</Typography.Text>}
+          </Spin>
         </Space>
       ),
     },
@@ -648,7 +722,8 @@ export default function HostDetail() {
       children: (
         <Spin spinning={vsphereLoading}>
           <Space direction="vertical" style={{ width: '100%' }} size={16}>
-            <Button onClick={loadVSphere}>刷新</Button>
+            <Space><Button onClick={loadVSphere}>刷新</Button>{canCheckBackups && <Link to={{ pathname: '/backup-probes', search: new URLSearchParams({ target: `vsphere/${uuid}` }).toString() }}>检查备份</Link>}</Space>
+            <LoadFailure error={loadErrors.vsphere} onRetry={loadVSphere} />
             <SectionTable
               title="虚拟机" unit="台" count={vsphereVMs.length} empty="暂无虚拟机数据"
               dataSource={vsphereVMs} rowKey="name"
@@ -719,7 +794,8 @@ export default function HostDetail() {
       children: (
         <Spin spinning={pveLoading}>
           <Space direction="vertical" style={{ width: '100%' }} size={16}>
-            <Button onClick={loadPVE}>刷新</Button>
+            <Space><Button onClick={loadPVE}>刷新</Button>{canCheckBackups && <Link to={{ pathname: '/backup-probes', search: new URLSearchParams({ target: `pve/${uuid}` }).toString() }}>检查备份</Link>}</Space>
+            <LoadFailure error={loadErrors.pve} onRetry={loadPVE} />
             {pveClusterSummary && (
               <Space wrap size={24} style={{ padding: '8px 4px' }}>
                 <Text>集群：<strong>{pveClusterSummary.name || '-'}</strong></Text>

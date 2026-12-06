@@ -98,20 +98,12 @@ func AIAnalyzeHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 读取 host_id（从 URL 查询参数或直接从 event 查）
-	hostIDStr := r.URL.Query().Get("host_id")
-	var hostID uint
-	if hostIDStr != "" {
-		fmt.Sscanf(hostIDStr, "%d", &hostID)
+	var event models.HostEvent
+	if err := db.DB.Where("id = ? AND tenant_id = ? AND type <> ?", eventID, getTenantID(r), "backup").First(&event).Error; err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "alert not found"})
+		return
 	}
-
-	if hostID == 0 {
-		var event models.HostEvent
-		if err := db.DB.First(&event, eventID).Error; err == nil {
-			hostID = event.HostID
-		}
-	}
-
+	hostID := event.HostID
 	if hostID == 0 {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "host_id required"})
 		return

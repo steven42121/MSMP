@@ -337,33 +337,72 @@ func errString(err error) string {
 	return err.Error()
 }
 
-// StartCollectorScheduler launches the background agentless collection loop.
-func StartCollectorScheduler() {
+// StartCollectorScheduler follows runtime leadership until ctx is canceled.
+func StartCollectorScheduler(ctx context.Context, isLeader func() bool) {
 	initCollectors()
 	if credService == nil {
 		log.Println("[scheduler] credential service unavailable, agentless collection disabled")
 		return
 	}
-	go runCollectorScheduler()
+	go runCollectorScheduler(ctx, isLeader)
 }
 
 const (
 	schedulerInterval    = 60 * time.Second
+	leaderCheckInterval  = time.Second
 	agentActiveWindow    = 5 * time.Minute
 	schedulerCollectTO   = 20 * time.Second
 	schedulerWorkers     = 8
 	channelFailThreshold = 5
 )
 
-func runCollectorScheduler() {
+func runCollectorScheduler(ctx context.Context, isLeader func() bool) {
 	ticker := time.NewTicker(schedulerInterval)
 	defer ticker.Stop()
-	for range ticker.C {
-		collectCycle()
+	leaderTicker := time.NewTicker(leaderCheckInterval)
+	defer leaderTicker.Stop()
+	runCollectorLoop(ctx, isLeader, ticker.C, leaderTicker.C, collectCycle)
+}
+
+// runCollectorLoop keeps one cycle at a time and cancels it on demotion.
+// A canceled cycle must finish before another cycle can start.
+func runCollectorLoop(ctx context.Context, isLeader func() bool, ticks, leaderChecks <-chan time.Time, collect func(context.Context)) {
+	var cycleDone <-chan struct{}
+	var cancelCycle context.CancelFunc
+	defer func() {
+		if cancelCycle != nil {
+			cancelCycle()
+		}
+	}()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-leaderChecks:
+			if cancelCycle != nil && !isLeader() {
+				cancelCycle()
+			}
+		case <-ticks:
+			if ctx.Err() != nil || cycleDone != nil || !isLeader() {
+				continue
+			}
+			cycleCtx, cancel := context.WithCancel(ctx)
+			cancelCycle = cancel
+			done := make(chan struct{})
+			cycleDone = done
+			go func() {
+				defer close(done)
+				collect(cycleCtx)
+			}()
+		case <-cycleDone:
+			cancelCycle()
+			cancelCycle = nil
+			cycleDone = nil
+		}
 	}
 }
 
-func collectCycle() {
+func collectCycle(ctx context.Context) {
 	type job struct {
 		host    models.Host
 		binding models.ChannelBinding
@@ -371,10 +410,13 @@ func collectCycle() {
 	var jobs []job
 	cutoff := time.Now().Add(-agentActiveWindow)
 	var hosts []models.Host
-	db.DB.Where("last_heartbeat IS NULL OR last_heartbeat < ?", cutoff).Find(&hosts)
+	db.DB.WithContext(ctx).Where("last_heartbeat IS NULL OR last_heartbeat < ?", cutoff).Find(&hosts)
 	for _, h := range hosts {
+		if ctx.Err() != nil {
+			return
+		}
 		var bs []models.ChannelBinding
-		db.DB.Where("host_id = ? AND enabled = ?", h.ID, true).Order("priority asc").Find(&bs)
+		db.DB.WithContext(ctx).Where("host_id = ? AND enabled = ?", h.ID, true).Order("priority asc").Find(&bs)
 		if len(bs) == 0 {
 			continue
 		}
@@ -396,18 +438,26 @@ func collectCycle() {
 	}
 	for _, j := range jobs {
 		j := j
+		select {
+		case <-ctx.Done():
+			wg.Wait()
+			return
+		case sem <- struct{}{}:
+		}
 		wg.Add(1)
-		sem <- struct{}{}
 		go func() {
 			defer wg.Done()
 			defer func() { <-sem }()
-			collectHost(j.host, j.binding, byHost[j.host.ID])
+			collectHost(ctx, j.host, j.binding, byHost[j.host.ID])
 		}()
 	}
 	wg.Wait()
 }
 
-func collectHost(host models.Host, binding models.ChannelBinding, gate chan struct{}) {
+func collectHost(parentCtx context.Context, host models.Host, binding models.ChannelBinding, gate chan struct{}) {
+	if parentCtx.Err() != nil {
+		return
+	}
 	select {
 	case gate <- struct{}{}:
 		defer func() { <-gate }()
@@ -415,7 +465,7 @@ func collectHost(host models.Host, binding models.ChannelBinding, gate chan stru
 		return // 该主机本周期已有采集在跑
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), schedulerCollectTO)
+	ctx, cancel := context.WithTimeout(parentCtx, schedulerCollectTO)
 	defer cancel()
 
 	ch, ok := channelReg.Get(binding.Type)
@@ -424,16 +474,20 @@ func collectHost(host models.Host, binding models.ChannelBinding, gate chan stru
 	}
 	cred := *credService
 	res, err := ch.Collect(ctx, &binding, decryptor{cred})
+	// Shutdown and leadership changes must not count as channel failures.
+	if parentCtx.Err() != nil {
+		return
+	}
 	if err != nil {
 		status := classifyErr(err)
-		db.DB.Model(&binding).Updates(map[string]interface{}{
+		db.DB.WithContext(parentCtx).Model(&binding).Updates(map[string]interface{}{
 			"last_status": status,
 			"fail_count":  binding.FailCount + 1,
 		})
 		binding.FailCount++
 		if binding.FailCount >= channelFailThreshold {
-			db.DB.Model(&binding).Update("enabled", false)
-			db.DB.Create(&models.CollectEvent{
+			db.DB.WithContext(parentCtx).Model(&binding).Update("enabled", false)
+			db.DB.WithContext(parentCtx).Create(&models.CollectEvent{
 				TenantID: host.TenantID, HostID: host.ID, ChannelID: binding.ID,
 				Type: "channel_disabled", Message: fmt.Sprintf("channel %s disabled after %d failures", binding.Type, binding.FailCount),
 			})
@@ -451,19 +505,21 @@ func collectHost(host models.Host, binding models.ChannelBinding, gate chan stru
 		Load1: res.Metrics.Load1, Load5: res.Metrics.Load5, Load15: res.Metrics.Load15,
 		UptimeSec: res.Metrics.UptimeSec,
 	}
-	if err := db.DB.Create(&sample).Error; err != nil {
+	if err := db.DB.WithContext(ctx).Create(&sample).Error; err != nil {
 		log.Printf("[scheduler] save metric failed host=%d: %v", host.ID, err)
 		return
 	}
-	db.DB.Model(&host).Updates(map[string]interface{}{
+	db.DB.WithContext(ctx).Model(&host).Updates(map[string]interface{}{
 		"status":         "online",
 		"last_heartbeat": now,
 	})
-	db.DB.Model(&binding).Updates(map[string]interface{}{
+	db.DB.WithContext(ctx).Model(&binding).Updates(map[string]interface{}{
 		"last_status": collectors.StatusOK,
 		"fail_count":  0,
 	})
-	EvaluateAlertsWithEngineering(host, sample)
+	if ctx.Err() == nil {
+		EvaluateAlertsWithEngineering(host, sample)
+	}
 }
 
 func classifyErr(err error) string {

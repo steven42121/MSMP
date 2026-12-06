@@ -12,7 +12,28 @@ import (
 	"MSMP/server/db"
 	"MSMP/server/models"
 	"MSMP/server/plugins"
+
+	"gorm.io/gorm"
 )
+
+// Keep backup evidence visible only to staff who can access the policy. Old
+// resolved alerts remain available as history even if a policy was reconfigured.
+func filterAlerts(query *gorm.DB, r *http.Request) *gorm.DB {
+	allowBackup := getRole(r) == "admin"
+	if allowBackup && r.URL.Query().Get("source") != "host" {
+		policy := db.DB.Model(&models.BackupPolicy{}).Select("1").
+			Where(`backup_policies.tenant_id = host_events.tenant_id AND backup_policies.id = host_events.backup_policy_id
+				AND backup_policies.config_version = host_events.backup_version`)
+		query = query.Where("(type IN ? OR (type = ? AND (resolved_at IS NOT NULL OR EXISTS (?))))",
+			[]string{"alert", "error", "offline"}, "backup", policy)
+	} else {
+		query = query.Where("type IN ?", []string{"alert", "error", "offline"})
+	}
+	if r.URL.Query().Get("source") == "backup" {
+		query = query.Where("type = ?", "backup")
+	}
+	return query
+}
 
 func AlertsHandler(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
@@ -23,7 +44,7 @@ func AlertsHandler(w http.ResponseWriter, r *http.Request) {
 	tenantID := getTenantID(r)
 	var events []models.HostEvent
 
-	query := db.DB.Where("tenant_id = ? AND type IN ('alert','error','offline')", tenantID)
+	query := filterAlerts(db.DB.WithContext(r.Context()).Where("tenant_id = ?", tenantID), r)
 
 	if level := r.URL.Query().Get("level"); level != "" {
 		query = query.Where("level = ?", level)
@@ -33,12 +54,18 @@ func AlertsHandler(w http.ResponseWriter, r *http.Request) {
 	}
 	if ack := r.URL.Query().Get("ack"); ack != "" {
 		query = query.Where("acknowledged = ?", ack == "true")
+		if ack == "false" {
+			query = query.Where("resolved_at IS NULL")
+		}
 	}
 
 	p := newPagination(r)
 	p.count(query, &models.HostEvent{})
 
-	p.scope(query.Order("created_at DESC")).Find(&events)
+	if err := p.scope(query.Order("created_at DESC, id DESC")).Find(&events).Error; err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "无法读取告警"})
+		return
+	}
 	p.write(w, events)
 }
 

@@ -115,6 +115,37 @@ func AlertDetailHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if event.Type == "backup" {
+		if getRole(r) != "admin" {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "alert not found"})
+			return
+		}
+		if len(parts) == 2 && parts[1] == "deliveries" && r.Method == http.MethodGet {
+			writeBackupDeliveries(w, r, event)
+			return
+		}
+		if len(parts) != 2 || parts[1] != "ack" || r.Method != http.MethodPost {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		current := db.DB.Model(&models.BackupPolicy{}).Select("1").
+			Where("id = ? AND tenant_id = ? AND config_version = ?", event.BackupPolicyID, tenantID, event.BackupVersion)
+		result := db.DB.WithContext(r.Context()).Model(&event).
+			Where("tenant_id = ? AND acknowledged = ? AND resolved_at IS NULL AND EXISTS (?)", tenantID, false, current).
+			Updates(map[string]any{"acknowledged": true, "acknowledged_by": getUserID(r), "acknowledged_at": time.Now().UTC()})
+		if result.Error != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "无法认领备份告警"})
+			return
+		}
+		if result.RowsAffected == 0 {
+			writeJSON(w, http.StatusConflict, map[string]string{"error": "备份告警已被认领、恢复或归档"})
+			return
+		}
+		auditLog(tenantID, getUserID(r), "ack", "backup-alert:"+parts[0], http.StatusOK)
+		writeJSON(w, http.StatusOK, map[string]string{"message": "acknowledged"})
+		return
+	}
+
 	switch {
 	case len(parts) >= 2 && parts[1] == "ack" && r.Method == http.MethodPost:
 		db.DB.Model(&event).Update("acknowledged", true)

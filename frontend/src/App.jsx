@@ -1,9 +1,11 @@
 import React, { Suspense, lazy } from 'react';
-import { BrowserRouter, Routes, Route, Navigate } from 'react-router-dom';
+import { BrowserRouter, Routes, Route, Navigate, useLocation, useNavigate } from 'react-router-dom';
+import { Result, Button } from 'antd';
 import MainLayout from './layouts/MainLayout';
 import Login from './pages/Login';
 import { useAuthStore } from './store/auth';
 import { useGlobalMouseTracker } from './hooks/useGlobalMouseTracker';
+import { pageRoutes } from './utils/navigation';
 
 // 路由级代码分割：登录页首屏直载，其余按需加载（配合 vite manualChunks vendor 分包）
 const Dashboard = lazy(() => import('./pages/Dashboard'));
@@ -23,26 +25,58 @@ const NotFound = lazy(() => import('./pages/NotFound'));
 const AIChat = lazy(() => import('./pages/AIChat'));
 const LLMConfig = lazy(() => import('./pages/LLMConfig'));
 const Probes = lazy(() => import('./pages/Probes'));
+const BackupProbes = lazy(() => import('./pages/BackupProbes'));
 const CronJobs = lazy(() => import('./pages/CronJobs'));
 const AssetInventory = lazy(() => import('./pages/AssetInventory'));
 const Plugins = lazy(() => import('./pages/Plugins'));
 const NodeManagement = lazy(() => import('./pages/NodeManagement'));
 const Security = lazy(() => import('./pages/Security'));
 
-function RouteFallback() {
-  return (
-    <div style={{ padding: '40px 8px' }}>
-      <div className="route-skeleton route-skeleton-title" />
-      <div className="route-skeleton" style={{ width: '62%' }} />
-      <div className="route-skeleton" style={{ width: '88%' }} />
-      <div className="route-skeleton" style={{ width: '74%' }} />
-    </div>
-  );
-}
+const pages = {
+  '/dashboard': Dashboard,
+  '/hosts': HostList,
+  '/hosts/:uuid': HostDetail,
+  '/hosts/:uuid/assets': AssetInventory,
+  '/monitor': Monitor,
+  '/tasks': Tasks,
+  '/tasks/:id': TaskDetail,
+  '/alerts': Alerts,
+  '/alert-rules': AlertRules,
+  '/agent-tokens': AgentTokens,
+  '/audit-logs': AuditLogs,
+  '/tenants': Tenants,
+  '/users': Users,
+  '/settings': Settings,
+  '/ai-chat': AIChat,
+  '/llm-config': LLMConfig,
+  '/probes': Probes,
+  '/backup-probes': BackupProbes,
+  '/cron-jobs': CronJobs,
+  '/plugins': Plugins,
+  '/cluster-nodes': NodeManagement,
+  '/security': Security,
+};
 
 function RequireAuth({ children }) {
   const token = useAuthStore((s) => s.token);
-  if (!token) return <Navigate to="/login" replace />;
+  const location = useLocation();
+  if (!token) return <Navigate to="/login" state={{ from: location }} replace />;
+  return children;
+}
+
+function RequireAdmin({ children }) {
+  const user = useAuthStore((s) => s.user);
+  const navigate = useNavigate();
+  if (user?.role !== 'admin') {
+    return (
+      <Result
+        status="403"
+        title="暂无访问权限"
+        subTitle="此页面仅对管理员开放，请联系管理员。"
+        extra={<Button type="primary" onClick={() => navigate('/dashboard')}>返回仪表盘</Button>}
+      />
+    );
+  }
   return children;
 }
 
@@ -62,31 +96,18 @@ export default function App() {
           }
         >
           <Route index element={<Navigate to="/dashboard" replace />} />
-          <Suspense fallback={<RouteFallback />}>
-            <Route path="dashboard" element={<Dashboard />} />
-            <Route path="hosts" element={<HostList />} />
-            <Route path="hosts/:uuid" element={<HostDetail />} />
-            <Route path="monitor" element={<Monitor />} />
-            <Route path="tasks" element={<Tasks />} />
-            <Route path="tasks/:id" element={<TaskDetail />} />
-            <Route path="alerts" element={<Alerts />} />
-            <Route path="alert-rules" element={<AlertRules />} />
-            <Route path="agent-tokens" element={<AgentTokens />} />
-            <Route path="audit-logs" element={<AuditLogs />} />
-            <Route path="tenants" element={<Tenants />} />
-            <Route path="users" element={<Users />} />
-            <Route path="settings" element={<Settings />} />
-            <Route path="ai-chat" element={<AIChat />} />
-            <Route path="llm-config" element={<LLMConfig />} />
-            <Route path="probes" element={<Probes />} />
-            <Route path="cron-jobs" element={<CronJobs />} />
-            <Route path="plugins" element={<Plugins />} />
-            <Route path="cluster-nodes" element={<NodeManagement />} />
-            <Route path="security" element={<Security />} />
-            <Route path="hosts/:uuid/assets" element={<AssetInventory />} />
-          </Suspense>
+          {pageRoutes.map(({ path, adminOnly }) => {
+            const Page = pages[path];
+            return (
+              <Route
+                key={path}
+                path={path.slice(1)}
+                element={adminOnly ? <RequireAdmin><Page /></RequireAdmin> : <Page />}
+              />
+            );
+          })}
         </Route>
-        <Route path="*" element={<NotFound />} />
+        <Route path="*" element={<Suspense fallback={<div role="status">正在加载页面…</div>}><NotFound /></Suspense>} />
       </Routes>
     </BrowserRouter>
   );

@@ -1,9 +1,12 @@
 package main
 
 import (
+	"bufio"
 	"context"
+	"errors"
 	"log"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -30,6 +33,8 @@ var (
 
 func main() {
 	log.Println("MSMP Server Starting...")
+	runtimeCtx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
 
 	// 加载配置
 	cfg, err := config.Load()
@@ -88,32 +93,16 @@ func main() {
 	// 启动时序数据降采样与保留策略清理
 	controllers.StartDownsampleCleanup()
 
-	// 启动 Cron 调度器并加载启用的任务
+	// 各节点从共享数据库领取到期任务。退出时等待执行结果落库。
+	cronDone := make(chan struct{})
+	go controllers.RunProbeNotificationSender(runtimeCtx, db.DB)
 	go func() {
-		sched := services.GetCronScheduler()
-		var jobs []models.CronJob
-		db.DB.Where("enabled = ?", true).Find(&jobs)
-		for _, job := range jobs {
-			next, err := services.NextRunAt(job.Expression)
-			if err != nil {
-				log.Printf("[Cron] skip job %d: invalid expr %s: %v", job.ID, job.Expression, err)
-				continue
-			}
-			job.NextRunAt = &next
-			db.DB.Model(&job).Update("next_run_at", next)
-			sched.AddJob(job.ID, job.Expression, services.CronWithContext(context.Background(), 30*time.Second, func(ctx context.Context) {
-				controllers.ExecuteCronJob(ctx, &job)
-			}))
-		}
-		log.Printf("[Cron] loaded %d enabled jobs", len(jobs))
+		defer close(cronDone)
+		services.RunCronScheduler(runtimeCtx, db.DB, controllers.ExecuteCronJob)
 	}()
 
-	// 启动无 Agent 采集调度器（仅 leader 执行）
-	if clusterState.Mode() == "cluster" && !clusterState.IsLeader() {
-		log.Println("[cluster] this node is follower, skipping CollectorScheduler")
-	} else {
-		controllers.StartCollectorScheduler()
-	}
+	// 每个节点持续观察角色变化，在当前 leader 上执行无 Agent 采集。
+	controllers.StartCollectorScheduler(runtimeCtx, clusterState.IsLeader)
 
 	// 启动心跳循环（所有节点互发心跳，用于节点发现与存活状态维护）
 	go clusterState.StartHeartbeatLoop()
@@ -136,6 +125,9 @@ func main() {
 	// 主机管理接口
 	mux.HandleFunc("/api/hosts", controllers.Audit("manage", "host", controllers.HostsHandler))
 	mux.HandleFunc("/api/hosts/", controllers.HostDetailHandler)
+	mux.HandleFunc("/api/backup-targets", controllers.RequireRole([]string{"admin"}, controllers.BackupTargetsHandler))
+	mux.HandleFunc("/api/backup-policies", controllers.RequireRole([]string{"admin"}, controllers.BackupPoliciesHandler))
+	mux.HandleFunc("/api/backup-policies/", controllers.RequireRole([]string{"admin"}, controllers.BackupPolicyHandler))
 
 	// 采集渠道管理接口（无 Agent 采集）
 	mux.HandleFunc("/api/channels/ssh-keypair", controllers.RequireRole([]string{"admin"}, controllers.SSHKeypairHandler))
@@ -180,7 +172,7 @@ func main() {
 
 	// 租户和用户管理
 	mux.HandleFunc("/api/tenants", controllers.Audit("manage", "tenant", controllers.RequireRole([]string{"admin"}, controllers.TenantsHandler)))
-	mux.HandleFunc("/api/users", controllers.UsersHandler)
+	mux.HandleFunc("/api/users", controllers.Audit("manage", "user", controllers.RequireRole([]string{"admin"}, controllers.UsersHandler)))
 	mux.HandleFunc("/api/users/", controllers.Audit("manage", "user", controllers.UserDetailHandler))
 
 	// 系统维护
@@ -197,6 +189,7 @@ func main() {
 	}))
 
 	// 可用性探测
+	mux.HandleFunc("/api/probes/types", controllers.RequireRole([]string{"admin", "member"}, controllers.ProbeTypesHandler))
 	mux.HandleFunc("/api/probes", controllers.RequireRole([]string{"admin", "member"}, controllers.ProbesHandler))
 	mux.HandleFunc("/api/probes/", controllers.RequireRole([]string{"admin", "member"}, func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/api/probes/run" || r.URL.Path == "/api/probes/" {
@@ -216,11 +209,14 @@ func main() {
 	mux.HandleFunc("/api/cron-jobs", controllers.RequireRole([]string{"admin"}, controllers.CronJobsHandler))
 	mux.HandleFunc("/api/cron-jobs/", controllers.RequireRole([]string{"admin"}, func(w http.ResponseWriter, r *http.Request) {
 		path := r.URL.Path
-		if strings.HasSuffix(path, "/run") {
+		switch {
+		case strings.HasSuffix(path, "/run"):
 			controllers.CronJobRunHandler(w, r)
-			return
+		case strings.HasSuffix(path, "/logs"):
+			controllers.CronJobLogsHandler(w, r)
+		default:
+			controllers.CronJobDetailHandler(w, r)
 		}
-		controllers.CronJobDetailHandler(w, r)
 	}))
 
 	// Agent Token 管理
@@ -301,36 +297,39 @@ func main() {
 		}
 	}()
 
-	// 优雅退出：等待活跃请求完成，超时强制关闭（防止 WebSocket 等长连接卡死）
-	var srv *http.Server
+	srv := &http.Server{
+		Addr:              cfg.Server.Addr,
+		Handler:           handler,
+		ReadTimeout:       30 * time.Second,
+		ReadHeaderTimeout: 10 * time.Second,
+		WriteTimeout:      60 * time.Second,
+		IdleTimeout:       120 * time.Second,
+	}
+	// 先创建 server 再监听退出信号，并等待 Shutdown 完成再退出主协程。
+	shutdownDone := make(chan struct{})
 	go func() {
-		sigCh := make(chan os.Signal, 1)
-		signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
-		<-sigCh
+		defer close(shutdownDone)
+		<-runtimeCtx.Done()
 		log.Println("Shutting down server (graceful) ...")
-
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
 		if err := srv.Shutdown(shutdownCtx); err != nil {
 			log.Printf("Graceful shutdown timeout, forcing close: %v", err)
 			_ = srv.Close()
 		}
+		select {
+		case <-cronDone:
+		case <-shutdownCtx.Done():
+			log.Println("Timed out waiting for cron runs to stop")
+		}
 		log.Println("Server stopped")
-		os.Exit(0)
 	}()
 
 	log.Printf("MSMP Server listening on %s", cfg.Server.Addr)
-	srv = &http.Server{
-		Addr:         cfg.Server.Addr,
-		Handler:      handler,
-		ReadTimeout:  30 * time.Second,
-		ReadHeaderTimeout: 10 * time.Second,
-		WriteTimeout: 60 * time.Second,
-		IdleTimeout:  120 * time.Second,
-	}
 	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 		log.Fatalf("Server failed: %v", err)
 	}
+	<-shutdownDone
 }
 
 // requestCounterMiddleware 包装内层 handler，统计请求数与错误数。
@@ -344,10 +343,50 @@ func requestCounterMiddleware(next http.Handler) http.Handler {
 
 type statusRecorder struct {
 	http.ResponseWriter
-	status int
+	status      int
+	wroteHeader bool
 }
 
 func (r *statusRecorder) WriteHeader(code int) {
+	if r.wroteHeader {
+		return
+	}
+	// Informational responses do not commit the final response status.
+	if code >= 100 && code < 200 && code != http.StatusSwitchingProtocols {
+		r.ResponseWriter.WriteHeader(code)
+		return
+	}
+	r.wroteHeader = true
 	r.status = code
 	r.ResponseWriter.WriteHeader(code)
+}
+
+func (r *statusRecorder) Write(p []byte) (int, error) {
+	if !r.wroteHeader {
+		r.WriteHeader(http.StatusOK)
+	}
+	return r.ResponseWriter.Write(p)
+}
+
+func (r *statusRecorder) Unwrap() http.ResponseWriter { return r.ResponseWriter }
+
+func (r *statusRecorder) Flush() {
+	if !r.wroteHeader {
+		r.WriteHeader(http.StatusOK)
+	}
+	_ = http.NewResponseController(r.ResponseWriter).Flush()
+}
+
+// gorilla/websocket requires Hijacker on the outermost response writer.
+func (r *statusRecorder) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	h, ok := r.ResponseWriter.(http.Hijacker)
+	if !ok {
+		return nil, nil, errors.New("response writer does not support hijacking")
+	}
+	conn, rw, err := h.Hijack()
+	if err == nil {
+		r.status = http.StatusSwitchingProtocols
+		r.wroteHeader = true
+	}
+	return conn, rw, err
 }

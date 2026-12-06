@@ -33,19 +33,19 @@ func normalizeNodeAddr(raw string) string {
 // LoadClusterNodes 从数据库加载启用的集群节点到集群状态。
 func LoadClusterNodes(state *clustering.ClusterState) {
 	var nodes []models.ClusterNode
-	db.DB.Where("enabled = ?", true).Find(&nodes)
-	if len(nodes) == 0 {
+	if err := db.DB.Find(&nodes).Error; err != nil {
+		return // A database failure must not clear the current membership.
+	}
+	if len(nodes) == 0 && !state.HasManagedNodes() {
 		return
 	}
 	addrs := make([]string, 0, len(nodes))
 	for _, n := range nodes {
-		if strings.TrimSpace(n.Address) != "" {
+		if n.Enabled && strings.TrimSpace(n.Address) != "" {
 			addrs = append(addrs, strings.TrimSpace(n.Address))
 		}
 	}
-	if len(addrs) > 0 {
-		state.RefreshNodes(addrs)
-	}
+	state.RefreshNodes(addrs)
 }
 
 // ClusterNodesHandler GET/POST /api/cluster/nodes

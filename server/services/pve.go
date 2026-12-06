@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -504,17 +505,24 @@ func (c *PVEClient) ListBackupContent(ctx context.Context, node, storage string)
 		Format  string `json:"format"`
 		Size    uint64 `json:"size"`
 		CTime   int64  `json:"ctime"`
-		VMID    int    `json:"vmid"`
+		VMID    json.Number `json:"vmid"`
 		Content string `json:"content"`
 	}
 	var items []contentItem
 	if err := c.do(ctx, http.MethodGet, path, nil, &items); err != nil {
 		return nil, fmt.Errorf("列出备份文件失败: %w", err)
 	}
+	if items == nil {
+		return nil, fmt.Errorf("备份存储未返回文件清单")
+	}
 	result := make([]PVEBackupContent, 0, len(items))
 	for _, it := range items {
+		if it.Content != "" && it.Content != "backup" {
+			continue
+		}
+		vmid, _ := strconv.Atoi(it.VMID.String())
 		result = append(result, PVEBackupContent{
-			VolID: it.VolID, Format: it.Format, Size: it.Size, CTime: it.CTime, VMID: it.VMID,
+			VolID: it.VolID, Format: it.Format, Size: it.Size, CTime: it.CTime, VMID: vmid,
 		})
 	}
 	return result, nil
@@ -592,6 +600,7 @@ func (c *PVEClient) ListNetworks(ctx context.Context, node string) ([]PVENetwork
 
 // PVEClusterResource 集群聚合资源（节点/VM/容器/存储）。
 type PVEClusterResource struct {
+	Template int     `json:"template,omitempty"`
 	Type    string  `json:"type"` // node / qemu / lxc / storage / cluster
 	ID      string  `json:"id"`
 	Name    string  `json:"name"`

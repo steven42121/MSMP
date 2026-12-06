@@ -3,11 +3,14 @@ import { Table, Button, Modal, Form, Input, Select, Tag, Space, Popconfirm, mess
 import { PlusOutlined, ReloadOutlined } from '@ant-design/icons';
 import dayjs from 'dayjs';
 import client from '../api/client';
+import { Link } from 'react-router-dom';
+import { useAuthStore } from '../store/auth';
 
 const { Text } = Typography;
 const roleColor = { admin: 'red', member: 'blue' };
 
 export default function Users() {
+  const currentUserID = useAuthStore((state) => state.user?.id);
   const [data, setData] = useState([]);
   const [loading, setLoading] = useState(false);
   const [keyword, setKeyword] = useState('');
@@ -16,6 +19,7 @@ export default function Users() {
   const [submitting, setSubmitting] = useState(false);
   const [createForm] = Form.useForm();
   const [editForm] = Form.useForm();
+  const editingSelf = editUser && String(editUser.id) === String(currentUserID);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -42,12 +46,14 @@ export default function Users() {
       load();
     } catch (e) {
       if (e.errorFields) return;
+      message.error(e.response?.data?.error || '用户创建失败，请重试');
     } finally {
       setSubmitting(false);
     }
   };
 
   const openEdit = (user) => {
+    editForm.resetFields();
     setEditUser(user);
     editForm.setFieldsValue({ email: user.email, role: user.role });
     setEditOpen(true);
@@ -59,13 +65,18 @@ export default function Users() {
     try {
       const values = await editForm.validateFields();
       setSubmitting(true);
-      await client.put()(`/users/${editUser.id}`, values);
+      await client.put()(`/users/${editUser.id}`, {
+        email: values.email,
+        role: values.role,
+        ...(!editingSelf && values.password ? { password: values.password } : {}),
+      });
       message.success('已更新');
       setEditOpen(false);
       setEditUser(null);
       load();
     } catch (e) {
       if (e.errorFields) return;
+      message.error(e.response?.data?.error || '用户更新失败，请重试');
     } finally {
       setSubmitting(false);
     }
@@ -171,9 +182,13 @@ export default function Users() {
               { value: 'member', label: '普通成员' },
             ]} />
           </Form.Item>
-          <Form.Item name="password" label="新密码" extra="留空则不修改密码">
-            <Input.Password />
-          </Form.Item>
+          {editingSelf ? (
+            <Text type="secondary">修改本人密码请前往 <Link to="/settings">设置中的“修改密码”</Link>，并验证当前密码。</Text>
+          ) : (
+            <Form.Item name="password" label="新密码" extra="留空则不修改密码" preserve={false}>
+              <Input.Password autoComplete="new-password" />
+            </Form.Item>
+          )}
         </Form>
       </Modal>
     </div>

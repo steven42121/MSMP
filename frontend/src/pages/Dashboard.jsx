@@ -1,18 +1,23 @@
-import React, { useEffect, useState, useMemo, useCallback } from 'react';
-import { Row, Col, Card, Statistic, Table, Button, List, Tag, Space, Typography } from 'antd';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Alert, Button, Card, Col, List, Row, Space, Table, Tag, Typography } from 'antd';
 import {
   DesktopOutlined,
-  CheckCircleOutlined,
   CloseCircleOutlined,
   WarningOutlined,
   ClusterOutlined,
   AlertOutlined,
+  ArrowRightOutlined,
+  DatabaseOutlined,
+  ReloadOutlined,
 } from '@ant-design/icons';
 import ReactECharts from 'echarts-for-react';
 import dayjs from 'dayjs';
+import { Link } from 'react-router-dom';
 import client from '../api/client';
+import { useAuthStore } from '../store/auth';
 import { useThemeStore } from '../store/theme';
 import { exportCSV } from '../utils/format';
+import './dashboard.css';
 
 const { Text } = Typography;
 
@@ -25,20 +30,23 @@ const STATUS_META = {
 
 const OS_COLORS = ['#667eea', '#764ba2', '#52c41a', '#faad14', '#ff4d4f', '#1890ff', '#13c2c2'];
 
-const STAT_CARDS = [
-  { title: '主机总数', key: 'total', icon: <DesktopOutlined />, color: '#667eea' },
-  { title: '在线主机', key: 'online', icon: <CheckCircleOutlined />, color: '#52c41a' },
-  { title: '离线主机', key: 'offline', icon: <CloseCircleOutlined />, color: '#ff4d4f' },
-  { title: '告警数量', key: 'alert', icon: <WarningOutlined />, color: '#faad14' },
-];
+const ALERT_FILTER = '/alerts?ack=false';
+const BACKUP_ALERT_FILTER = '/alerts?source=backup&ack=false';
+
+const HOST_SAMPLE_LIMIT = 100;
+const LEVEL_META = {
+  critical: { label: '严重', color: 'red' },
+  warning: { label: '警告', color: 'orange' },
+  info: { label: '信息', color: 'blue' },
+};
 
 const HOST_COLUMNS = [
-  { title: '主机名', dataIndex: 'hostname', key: 'hostname' },
+  { title: '主机名', dataIndex: 'hostname', key: 'hostname', render: (name, host) => <Link to={`/hosts/${encodeURIComponent(host.uuid)}`}>{name || host.uuid}</Link> },
   { title: '操作系统', dataIndex: 'os', key: 'os' },
   { title: 'IP', dataIndex: 'ip', key: 'ip' },
   {
     title: '状态', dataIndex: 'status', key: 'status',
-    render: (s) => <span className={`status-dot ${s}`}>{STATUS_META[s]?.label || s}</span>,
+    render: (status) => <span><i aria-hidden="true" className={`status-dot ${status}`} />{STATUS_META[status]?.label || status}</span>,
   },
 ];
 
@@ -61,6 +69,7 @@ function buildPieOption(title, data, dark) {
   const cLine = dark ? 'rgba(255,255,255,0.25)' : 'rgba(0,0,0,0.3)';
   const cBorder = dark ? 'rgba(22,22,28,0.9)' : '#fff';
   return {
+    animation: false,
     title: { text: title, left: 'center', top: 0, textStyle: { fontSize: 14, fontWeight: 600, color: cTitle } },
     tooltip: { trigger: 'item', formatter: '{b}: {c}（{d}%）' },
     legend: {
@@ -93,170 +102,209 @@ function buildPieOption(title, data, dark) {
   };
 }
 
-// ── 主页面 ──────────────────────────────────────────────────────────────────
-export default function Dashboard() {
-  const { dark } = useThemeStore();
-  const [stats, setStats] = useState({ total: 0, online: 0, pending: 0, offline: 0, alert: 0 });
-  const [hosts, setHosts] = useState([]);
-  const [recentAlerts, setRecentAlerts] = useState([]);
+function BackupSummary({ policies, loading, error }) {
+  const failed = (policy) => Boolean(policy.last_error) || policy.last_status === 'error';
+  const priority = (policy) => {
+    const result = policy.last_counts;
+    if (result?.stale || result?.missing) return 0;
+    if (failed(policy) || result?.unknown) return 1;
+    return 2;
+  };
+  const recent = [...(policies ?? [])]
+    .sort((a, b) => priority(a) - priority(b) || (b.last_checked_at || '').localeCompare(a.last_checked_at || ''))
+    .slice(0, 4);
+  return (
+    <Card className="duty-panel" title={<><DatabaseOutlined /> 备份健康</>} extra={<Link to="/backup-probes">备份策略 <ArrowRightOutlined /></Link>}>
+      <List
+        className="duty-list"
+        dataSource={recent}
+        renderItem={(policy) => {
+          const result = policy.last_counts;
+          return (
+            <List.Item className="duty-row">
+              <div className="duty-item">
+                <Link className="duty-item-title" to={`/backup-probes?policy=${policy.id}`}>{policy.name}</Link>
+                <Text type="secondary" className="duty-item-details">
+                  {policy.last_checked_at
+                    ? `${dayjs(policy.last_checked_at).format('MM-DD HH:mm')} · 时限 ${policy.max_age_hours} 小时`
+                    : '等待首次检查'}
+                </Text>
+              </div>
+              <Space size={4} wrap className="duty-tags">
+                {failed(policy) && <Tag color="orange">读取失败</Tag>}
+                {Boolean(result?.stale) && <Tag color="orange">{result.stale} 超时</Tag>}
+                {Boolean(result?.missing) && <Tag color="red">{result.missing} 缺失</Tag>}
+                {Boolean(result?.unknown) && <Tag>{result.unknown} 无法确认</Tag>}
+                {result && !result.stale && !result.missing && !result.unknown &&
+                  (result.fresh ? <Tag color="green">{result.fresh} 时限内</Tag> : <Tag>无可检查对象</Tag>)}
+              </Space>
+            </List.Item>
+          );
+        }}
+        locale={{ emptyText: <Text type="secondary">{!policies && error ? '备份策略暂不可用' : !policies && loading ? '正在读取备份策略…' : '尚未配置备份策略'}</Text> }}
+      />
+    </Card>
+  );
+}
 
-  const loadStats = useCallback(async () => {
+function DutyDashboard({ isAdmin }) {
+  const dark = useThemeStore((state) => state.dark);
+  const [data, setData] = useState({});
+  const [errors, setErrors] = useState([]);
+  const [refreshedAt, setRefreshedAt] = useState(null);
+  const [refreshing, setRefreshing] = useState(true);
+  const inFlight = useRef(null);
+
+  const refresh = useCallback(async () => {
+    if (inFlight.current) return;
+    const controller = new AbortController();
+    inFlight.current = controller;
+    setRefreshing(true);
+
+    const get = (path, params) => client.request('GET', path, { params, signal: controller.signal });
+    const sources = [
+      ['hosts', '主机', get('/hosts', { page_size: HOST_SAMPLE_LIMIT })],
+      ['online', '在线主机', get('/hosts', { status: 'online', page_size: 1 })],
+      ['pending', '待接入主机', get('/hosts', { status: 'pending', page_size: 1 })],
+      ['offline', '离线主机', get('/hosts', { status: 'offline', page_size: 1 })],
+      ['alerts', '未确认告警', get('/alerts', { ack: false, page_size: 5 })],
+    ];
+    if (isAdmin) {
+      sources.push(
+        ['backupAlerts', '备份告警', get('/alerts', { source: 'backup', ack: false, page_size: 1 })],
+        ['policies', '备份策略', get('/backup-policies')],
+      );
+    }
+
     try {
-      const [all, online, pending, alerts] = await Promise.all([
-        client.get()('/hosts', { page_size: 1 }),
-        client.get()('/hosts', { status: 'online', page_size: 1 }),
-        client.get()('/hosts', { status: 'pending', page_size: 1 }),
-        client.get()('/alerts', { page_size: 1 }),
-      ]);
-      const total = all.total || 0;
-      const onlineCount = online.total || 0;
-      const pendingCount = pending.total || 0;
-      setStats({
-        total,
-        online: onlineCount,
-        pending: pendingCount,
-        offline: total - onlineCount - pendingCount,
-        alert: alerts.total || 0,
+      const results = await Promise.allSettled(sources.map((source) => source[2]));
+      if (controller.signal.aborted) return;
+      const updates = {};
+      const failures = [];
+      results.forEach((result, index) => {
+        const [key, label] = sources[index];
+        if (result.status === 'fulfilled') updates[key] = result.value;
+        else failures.push({ key, label });
       });
-    } catch (e) {
-      console.error('Failed to load stats:', e);
+      setData((previous) => ({ ...previous, ...updates }));
+      setErrors(failures);
+      if (failures.length === 0) setRefreshedAt(new Date());
+      setRefreshing(false);
+    } finally {
+      if (inFlight.current === controller) inFlight.current = null;
     }
-  }, []);
-
-  const loadHosts = useCallback(async () => {
-    try {
-      const resp = await client.get()('/hosts', { page_size: 100 });
-      setHosts(resp.data || []);
-    } catch (e) {
-      console.error('Failed to load hosts:', e);
-    }
-  }, []);
-
-  const loadAlerts = useCallback(async () => {
-    try {
-      const resp = await client.get()('/alerts', { page_size: 5 });
-      setRecentAlerts(resp.data || []);
-    } catch (e) {}
-  }, []);
+  }, [isAdmin]);
 
   useEffect(() => {
-    loadStats();
-    loadHosts();
-    loadAlerts();
-    const timer = setInterval(() => { loadStats(); loadAlerts(); }, 30_000);
-    return () => clearInterval(timer);
-  }, [loadStats, loadHosts, loadAlerts]);
+    refresh();
+    const timer = setInterval(refresh, 30_000);
+    return () => {
+      clearInterval(timer);
+      inFlight.current?.abort();
+      inFlight.current = null;
+    };
+  }, [refresh]);
 
-  const recentHosts = useMemo(() => hosts.slice(0, 10), [hosts]);
-  const osDist = useMemo(() => {
-    const dist = {};
-    hosts.forEach((h) => { const k = h.os || '未知'; dist[k] = (dist[k] || 0) + 1; });
-    return dist;
-  }, [hosts]);
+  const hosts = data.hosts?.data;
+  const recentAlerts = data.alerts?.data;
+  const statusOption = useMemo(() => {
+    const distribution = Object.entries(STATUS_META).map(([key, status]) => ({
+      name: status.label,
+      value: data[key]?.total,
+      itemStyle: { color: status.color },
+    }));
+    return buildPieOption('主机状态分布', distribution.every(({ value }) => Number.isFinite(value)) ? distribution : [], dark);
+  }, [data.online, data.pending, data.offline, dark]);
 
-  const statusOption = useMemo(() => buildPieOption('主机状态分布', [
-    { name: '在线', value: stats.online, itemStyle: { color: STATUS_META.online.color } },
-    { name: '待接入', value: stats.pending, itemStyle: { color: STATUS_META.pending.color } },
-    { name: '离线', value: stats.offline, itemStyle: { color: STATUS_META.offline.color } },
-  ], dark), [stats, dark]);
+  const osOption = useMemo(() => {
+    const distribution = new Map();
+    for (const host of hosts || []) {
+      const name = host.os || '未知';
+      distribution.set(name, (distribution.get(name) ?? 0) + 1);
+    }
+    return buildPieOption('近期主机操作系统分布',
+      [...distribution].map(([name, value], i) => ({ name, value, itemStyle: { color: OS_COLORS[i % OS_COLORS.length] } })),
+      dark);
+  }, [hosts, dark]);
 
-  const osOption = useMemo(() => buildPieOption('操作系统分布',
-    Object.entries(osDist).map(([name, value], i) => ({ name, value, itemStyle: { color: OS_COLORS[i % OS_COLORS.length] } })),
-    dark), [osDist, dark]);
+  const summaries = [
+    { label: '待确认告警', value: data.alerts?.total, icon: AlertOutlined, to: ALERT_FILTER, tone: 'warning' },
+    ...(isAdmin ? [{ label: '待确认备份告警', value: data.backupAlerts?.total, icon: DatabaseOutlined, to: BACKUP_ALERT_FILTER, tone: 'backup' }] : []),
+    { label: '离线主机', value: data.offline?.total, icon: CloseCircleOutlined, to: '/hosts', tone: 'danger' },
+    { label: '在线 / 主机总数', value: data.online && data.hosts ? `${data.online.total} / ${data.hosts.total}` : data.hosts?.total !== undefined ? `— / ${data.hosts.total}` : undefined, icon: DesktopOutlined, to: '/hosts', tone: 'hosts' },
+  ];
 
   return (
-    <div>
-      <div className="page-header" style={{ marginBottom: 24 }}>
-        <div>
-          <div className="page-title">仪表盘</div>
-          <Text type="secondary" style={{ fontSize: 13 }}>实时监控主机状态与告警概览</Text>
+    <div className="duty-dashboard">
+      <header className="page-header">
+        <h1 className="page-title">值班总览</h1>
+        <div className="duty-refresh">
+          <Text type="secondary">{refreshedAt ? `上次完整更新 ${dayjs(refreshedAt).format('HH:mm:ss')}` : refreshing ? '正在读取…' : '等待完整更新'}</Text>
+          <Button icon={<ReloadOutlined />} loading={refreshing} onClick={refresh}>刷新</Button>
         </div>
+      </header>
+
+      {errors.length > 0 && (
+        <Alert type="warning" showIcon message={`${errors.map((error) => error.label).join('、')}更新失败。受影响的项目保留上次读取结果。`} />
+      )}
+
+      <section aria-label="值班指标" className="duty-summaries">
+        {summaries.map(({ label, value, icon: Icon, to, tone }) => (
+          <Link className={`duty-summary duty-${tone}`} key={label} to={to}>
+            <div className="duty-summary-caption"><Icon /><span>{label}</span><ArrowRightOutlined /></div>
+            <strong className="duty-summary-value">{value ?? '—'}</strong>
+          </Link>
+        ))}
+      </section>
+
+      <div className={`duty-panels${isAdmin ? ' duty-panels-pair' : ''}`}>
+        <Card className="duty-panel" title={<><WarningOutlined /> 最近未确认告警</>} extra={<Link to={ALERT_FILTER}>查看告警 <ArrowRightOutlined /></Link>}>
+          <List
+            className="duty-list"
+            dataSource={recentAlerts || []}
+            renderItem={(item) => {
+              const level = LEVEL_META[item.level];
+              return (
+                <List.Item className="duty-row">
+                  <Tag color={level?.color}>{item.type === 'backup' ? '备份' : level?.label || item.level}</Tag>
+                  <div className="duty-item">
+                    <Link className="duty-item-title" to={item.type === 'backup' ? BACKUP_ALERT_FILTER : ALERT_FILTER}>{item.message}</Link>
+                    <Text type="secondary" className="duty-item-details">{dayjs(item.created_at).format('MM-DD HH:mm')}</Text>
+                  </div>
+                </List.Item>
+              );
+            }}
+            locale={{ emptyText: <Text type="secondary">{!data.alerts && errors.some((error) => error.key === 'alerts') ? '告警暂不可用' : !data.alerts && refreshing ? '正在读取告警…' : '没有待确认告警'}</Text> }}
+          />
+        </Card>
+        {isAdmin && <BackupSummary policies={data.policies} loading={refreshing} error={errors.some((error) => error.key === 'policies')} />}
       </div>
 
-      {/* 统计卡片 */}
-      <Row gutter={[16, 16]} style={{ marginBottom: 24 }}>
-        {STAT_CARDS.map((card) => (
-          <Col key={card.key} xs={12} sm={12} md={6}>
-            <Card className="liquid-glass" style={{ borderRadius: 20, border: 'none', cursor: 'default' }}>
-              <Statistic
-                title={
-                  <Space>
-                    <span style={{ color: card.color }}>{card.icon}</span>
-                    <span style={{ fontSize: 13, fontWeight: 500 }}>{card.title}</span>
-                  </Space>
-                }
-                value={stats[card.key]}
-                valueStyle={{ color: card.color, fontWeight: 700, fontSize: 32 }}
-              />
-            </Card>
-          </Col>
-        ))}
-      </Row>
-
-      {/* 状态分布 + 告警 */}
-      <Row gutter={[16, 16]} style={{ marginBottom: 24 }}>
+      <Row gutter={[16, 16]} className="duty-charts">
         <Col xs={24} md={12}>
-          <Card className="liquid-glass" style={{ borderRadius: 16, border: 'none' }}>
-            <ReactECharts option={statusOption} style={{ height: 260 }} />
+          <Card className="duty-panel">
+            <ReactECharts option={statusOption} style={{ height: 250 }} />
           </Card>
         </Col>
         <Col xs={24} md={12}>
-          <Card className="liquid-glass" style={{ borderRadius: 16, border: 'none' }}
-            title={<Space><AlertOutlined style={{ color: '#faad14' }} /><span>最新告警</span></Space>}
-          >
-            <List
-              size="small"
-              dataSource={recentAlerts}
-              renderItem={(item) => (
-                <List.Item style={{ padding: '8px 0' }}>
-                  <Space>
-                    <Tag color={item.level === 'critical' ? 'red' : item.level === 'warning' ? 'orange' : 'blue'} style={{ borderRadius: 4 }}>
-                      {item.level.toUpperCase()}
-                    </Tag>
-                    <span style={{ maxWidth: 260, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                      {item.message}
-                    </span>
-                    <span style={{ color: 'rgba(0,0,0,0.35)', fontSize: 12, flexShrink: 0 }}>
-                      {dayjs(item.created_at).format('MM-DD HH:mm')}
-                    </span>
-                  </Space>
-                </List.Item>
-              )}
-              locale={{ emptyText: <Text type="secondary" style={{ textAlign: 'center', display: 'block', padding: '24px 0' }}>暂无告警数据</Text> }}
-            />
+          <Card className="duty-panel">
+            <ReactECharts option={osOption} style={{ height: 250 }} />
+            {hosts && data.hosts.total > hosts.length && <Text type="secondary" className="duty-chart-note">按最近 {hosts.length} 台主机统计，共 {data.hosts.total} 台。</Text>}
           </Card>
         </Col>
       </Row>
 
-      {/* 操作系统分布 */}
-      <Row gutter={[16, 16]} style={{ marginBottom: 24 }}>
-        <Col xs={24} md={12}>
-          <Card className="liquid-glass" style={{ borderRadius: 16, border: 'none' }}>
-            <ReactECharts option={osOption} style={{ height: 260 }} />
-          </Card>
-        </Col>
-      </Row>
-
-      {/* 最近主机 */}
-      <Card className="liquid-glass" style={{ borderRadius: 16, border: 'none' }}
-        title={<Space><DesktopOutlined style={{ color: '#667eea' }} /><span>最近主机</span></Space>}
-        extra={
-          <Button type="primary" ghost onClick={() => exportCSV(hosts, EXPORT_COLUMNS, 'hosts.csv')}
-            icon={<ClusterOutlined />} style={{ borderRadius: 8 }}>
-            导出 CSV
-          </Button>
-        }
-      >
-        <Table
-          columns={HOST_COLUMNS}
-          dataSource={recentHosts}
-          rowKey="uuid"
-          pagination={false}
-          scroll={{ x: 'max-content' }}
-          size="middle"
-          locale={{ emptyText: <Text type="secondary">暂无主机数据</Text> }}
-        />
+      <Card className="duty-panel" title={<><DesktopOutlined /> 最近主机</>}
+        extra={<Button onClick={() => exportCSV(hosts, EXPORT_COLUMNS, 'hosts.csv')} disabled={!hosts?.length} icon={<ClusterOutlined />}>导出 CSV</Button>}>
+        <Table columns={HOST_COLUMNS} dataSource={hosts?.slice(0, 10)} rowKey="uuid" pagination={false} scroll={{ x: 'max-content' }} size="middle"
+          locale={{ emptyText: <Text type="secondary">{errors.some((error) => error.key === 'hosts') ? '主机暂不可用' : !hosts && refreshing ? '正在读取主机…' : '暂无主机'}</Text> }} />
       </Card>
     </div>
   );
+}
+
+export default function Dashboard() {
+  const user = useAuthStore((state) => state.user);
+  const tenant = useAuthStore((state) => state.tenant);
+  return <DutyDashboard key={`${tenant?.id}:${user?.id}:${user?.role}`} isAdmin={user?.role === 'admin'} />;
 }

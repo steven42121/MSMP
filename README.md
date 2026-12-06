@@ -14,14 +14,53 @@
 | **智能告警** | 阈值规则 + 抑制（防风暴）+ 静默（维护窗口）+ 升级（未处理自动升级）；通知分发到多渠道（Webhook / 钉钉 / 飞书 / 企业微信 / 邮件 SMTP / Slack） |
 | **远程终端** | 浏览器内 WebSSH + 会话录制回放；SFTP 文件浏览、上传、下载、重命名 |
 | **虚拟化管理** | ESXi vSphere + Proxmox VE：虚拟机/容器电源操作、快照管理、备份、guest 详情、数据存储、网络、集群聚合视图 |
-| **插件体系** | 通用插件框架：通知/采集/探测统一纳管，插件实例可配置、启停、测试，敏感字段加密与掩码 |
+| **插件体系** | 可搜索的插件库，通知渠道实例管理，内置探测与基于 JSON 清单的 Exporter 扩展 |
 | **AI 运维** | AI 助手对话、告警根因分析、报告生成，可配置大模型（LLM）；MCP 工具体系（危险操作人工审批） |
 | **网络安全管理** | 端口暴露风险审计（18 类高风险端口）、安全基线检查、防火墙管理（firewalld/ufw） |
 | **多节点集群** | 统一 PostgreSQL 共享库，节点自动选举 leader，前端节点管理，nginx 负载均衡，一键多节点部署 |
-| **可用性探测** | HTTP/TCP/SSL 探测 + Cron 定时任务调度器 |
+| **可用性探测** | HTTP、TCP、SSL、Blackbox 模块和 Exporter 指标探测，支持 Cron 调度、故障与恢复通知 |
+| **备份探测** | 定时检查 Proxmox VE 归档和 ESXi / vCenter 作业标记，在首页查看结果、异常和恢复 |
 | **可观测性** | Prometheus 格式 `/metrics`、时序降采样与保留策略、进程/端口/软件包资产清单 |
 | **Agent 运维** | 任务下发（远程命令执行）、自动升级（服务端下发）、多节点故障转移、优雅退出、零停机更新 |
 | **安全** | 多租户隔离、角色权限（admin/member）、AES-256-GCM 凭据加密、审计日志、登录锁定、IP 白名单 |
+
+## 使用与扩展探测插件
+
+在「插件中心」中搜索 Redis、PostgreSQL、MySQL 或 Blackbox，新建探测并填写目标。指标插件读取已有 Exporter 的完整 `/metrics` 地址。Blackbox 插件需要一个已部署的 Blackbox Exporter，可使用其中已配置的 HTTP、TCP、DNS、ICMP 等模块。保存后可手动验证，再到「定时任务」选择探测和 Cron 表达式。
+
+勾选「故障与恢复通知」后，连续两次定时探测确认目标不可用会触发一次故障消息，随后首次恢复会发送恢复消息及持续时间。接收方是本租户已启用的通知渠道。手动验证、Exporter 认证失败或缺少指标不计入故障次数。
+
+### 加入自定义插件
+
+将下列内容保存为 UTF-8 文件 `app-ready.json`，放入服务端环境变量 `MSMP_PROBE_CATALOG_DIR` 指定的目录，然后重启服务。Docker 部署须将该目录挂载到容器，多节点部署须在每个节点使用相同的清单和版本。插件启动时注册，可在插件目录、探测表单和定时任务中使用。
+
+```json
+{
+  "version": 1,
+  "id": "app-ready",
+  "name": "应用就绪状态",
+  "description": "读取应用 Exporter 的 /metrics，检查 app_ready 是否为 1。",
+  "driver": "prometheus_metric",
+  "metric": "app_ready",
+  "equals": 1
+}
+```
+
+- `prometheus_metric` 支持 Prometheus 文本格式中的单个无标签样本，指标必须等于 `equals`。指标缺失、重复或响应无法读取时显示执行错误。
+- `blackbox` 使用 `module` 代替 `metric` 和 `equals`，值为现有 Blackbox Exporter 中的模块名，例如 `tcp_connect`。用户在页面填写目标和 Exporter 地址。
+- `id` 使用小写字母开头，最多 16 个小写字母、数字或短横线。应保留已有插件的 ID，已保存的探测通过它查找插件。清单有误或 ID 冲突时，服务记录启动诊断并继续加载其他清单。每个 JSON 文件对应一个插件。[内置清单示例](server/probecatalog/builtin)
+
+### 虚拟化备份探测
+
+管理员在「备份探测」中选择已启用 PVE 或 vSphere 采集渠道的主机，设置允许的最大备份年龄，再运行检查。默认窗口为 24 小时。
+
+在「备份探测」创建策略后，点击「立即检查」即可按保存的备份时限运行并查看结果。每项策略保留最近 30 次检查记录，并标记手动或定时来源。需要持续检查时，可为策略添加定时任务。策略可以选择一个已启用的通知渠道，也可以发往租户的所有启用渠道。
+
+定时检查发现超时或缺少备份时，按策略建立一条告警。管理员可在「告警」认领并查看通知投递记录。此前异常的对象全部取得时限内的证据后，告警自动恢复。平台读取失败和证据无法确认会在检查结果中显示，已有告警继续保留。
+
+- **Proxmox VE** 按当前 VMID 查找可见备份存储中的归档，列出最新归档标识和时间。存储离线、权限不足或证据不完整时，页面会提示覆盖范围。
+- **VMware ESXi / vCenter** 读取备份工具在成功完成作业后写入虚拟机高级设置的 `guestinfo.msmp.lastSuccessfulBackup`，值为带时区的 RFC3339 时间，例如 `2026-12-04T10:00:00Z`。缺失或无效的标记显示为「无法确认」。虚拟机快照不会被计入备份。
+- 报告用于检查备份证据的新鲜度。实际可恢复性需通过恢复演练验证。
 
 ## 技术栈
 
@@ -181,6 +220,18 @@ Release 二进制包支持 Linux AMD64、Linux ARM64 和 Windows AMD64。需要�
 - 多节点部署：当前工作区 内的 `.monkeycode/docs/CLUSTER_DEPLOY.md`
 - 开发者指南：当前工作区 内的 `.monkeycode/docs/DEVELOPER_GUIDE.md`
 
+## 验证
+
+```bash
+cd server && go test ./... && go vet ./...
+cd ../agent && go test ./... && go vet ./...
+cd ../frontend && npm test && npm run build
+```
+
+前端回归测试使用 Node.js 内置测试运行器，覆盖节点故障转移、写请求不重试及导航权限。
+集群采集器持续检查当前 Leader，角色切换时取消原节点正在进行的采集；被删除或禁用的远端节点不再参与选举。
+现有选举基于心跳与地址排序，不提供网络分区下的互斥保证。
+
 ## Roadmap
 
 ### 已完成
@@ -197,12 +248,12 @@ Release 二进制包支持 Linux AMD64、Linux ARM64 和 Windows AMD64。需要�
 - [x] Agent 自动升级 + 零停机更新
 - [x] 多租户隔离、角色权限、AES-256-GCM 凭据加密
 - [x] Docker 部署 + GitHub Release 多平台打包（linux/darwin/windows/arm64/esxi/pve）
+- [x] 采集调度器随运行时 Leader 切换启停，取消降级节点的在途采集
 
 ### 计划中
 - [ ] VM 创建/克隆/迁移（待真实 PVE/ESXi 环境验证）
 - [ ] noVNC / WebMKS 虚拟控制台（待真实环境）
 - [ ] 移动端只读查看器（PWA）
-- [ ] 采集调度器多节点运行时 leader 动态迁移
 - [ ] 主机组维度细粒度权限
 
 ## License

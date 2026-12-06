@@ -8,11 +8,13 @@ import (
 	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/smtp"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -54,24 +56,52 @@ func hostLabel(host string) string {
 	return host
 }
 
-func postJSON(ctx context.Context, url string, payload interface{}) error {
+// Robot services can reject a message in a successful HTTP response.
+func postJSON(ctx context.Context, endpoint string, payload interface{}, provider string) error {
 	body, err := json.Marshal(payload)
 	if err != nil {
 		return err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
 	if err != nil {
-		return err
+		return errors.New("通知地址无效")
 	}
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := notifyHTTPClient.Do(req)
 	if err != nil {
-		return err
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		// Webhook URLs often contain credentials in the path or query.
+		return errors.New("无法连接通知服务，请检查渠道地址和网络")
 	}
 	defer resp.Body.Close()
-	respBody, _ := io.ReadAll(resp.Body)
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(respBody)))
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("通知服务返回 HTTP %d", resp.StatusCode)
+	}
+	if provider == "" {
+		return nil
+	}
+	var ack struct {
+		Errcode    *int `json:"errcode"`
+		Code       *int `json:"code"`
+		StatusCode *int `json:"StatusCode"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 65536)).Decode(&ack); err != nil {
+		return fmt.Errorf("%s 返回的通知回执无效", provider)
+	}
+	code := ack.Errcode
+	if provider == "飞书" {
+		code = ack.Code
+		if code == nil {
+			code = ack.StatusCode
+		}
+	}
+	if code == nil {
+		return fmt.Errorf("%s 回执缺少状态码", provider)
+	}
+	if *code != 0 {
+		return fmt.Errorf("%s 拒绝通知（错误码 %d）", provider, *code)
 	}
 	return nil
 }
@@ -105,7 +135,7 @@ func (WebhookPlugin) Send(ctx context.Context, cfg map[string]string, n Notifica
 		"hostname":  n.Hostname,
 		"host_uuid": n.HostUUID,
 		"time":      n.Time,
-	})
+	}, "")
 }
 
 func (w WebhookPlugin) Test(ctx context.Context, cfg map[string]string) error {
@@ -130,7 +160,7 @@ func (DingTalkPlugin) Meta() PluginMeta {
 }
 
 func (DingTalkPlugin) Send(ctx context.Context, cfg map[string]string, n Notification) error {
-	url := "https://oapi.dingtalk.com/robot/send?access_token=" + cfg["access_token"]
+	query := url.Values{"access_token": {cfg["access_token"]}}
 	content := buildText(n)
 	if kw := cfg["keyword"]; kw != "" {
 		content = kw + "\n" + content
@@ -142,9 +172,10 @@ func (DingTalkPlugin) Send(ctx context.Context, cfg map[string]string, n Notific
 	if secret := cfg["secret"]; secret != "" {
 		ts := strconv.FormatInt(time.Now().UnixMilli(), 10)
 		sign := hmacSHA256B64(secret, ts+"\n"+secret)
-		url += "&timestamp=" + ts + "&sign=" + sign
+		query.Set("timestamp", ts)
+		query.Set("sign", sign)
 	}
-	return postJSON(ctx, url, payload)
+	return postJSON(ctx, "https://oapi.dingtalk.com/robot/send?"+query.Encode(), payload, "钉钉")
 }
 
 func (d DingTalkPlugin) Test(ctx context.Context, cfg map[string]string) error {
@@ -175,9 +206,9 @@ func (FeishuPlugin) Send(ctx context.Context, cfg map[string]string, n Notificat
 	if secret := cfg["secret"]; secret != "" {
 		ts := strconv.FormatInt(time.Now().Unix(), 10)
 		payload["timestamp"] = ts
-		payload["sign"] = hmacSHA256B64(secret, ts+"\n"+secret)
+		payload["sign"] = hmacSHA256B64(ts+"\n"+secret, "")
 	}
-	return postJSON(ctx, cfg["webhook_url"], payload)
+	return postJSON(ctx, cfg["webhook_url"], payload, "飞书")
 }
 
 func (f FeishuPlugin) Test(ctx context.Context, cfg map[string]string) error {
@@ -200,11 +231,11 @@ func (WeComPlugin) Meta() PluginMeta {
 }
 
 func (WeComPlugin) Send(ctx context.Context, cfg map[string]string, n Notification) error {
-	url := "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=" + cfg["webhook_key"]
-	return postJSON(ctx, url, map[string]interface{}{
+	endpoint := "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=" + url.QueryEscape(cfg["webhook_key"])
+	return postJSON(ctx, endpoint, map[string]interface{}{
 		"msgtype": "text",
 		"text":    map[string]string{"content": buildText(n)},
-	})
+	}, "企业微信")
 }
 
 func (w WeComPlugin) Test(ctx context.Context, cfg map[string]string) error {
@@ -227,7 +258,7 @@ func (SlackPlugin) Meta() PluginMeta {
 }
 
 func (SlackPlugin) Send(ctx context.Context, cfg map[string]string, n Notification) error {
-	return postJSON(ctx, cfg["webhook_url"], map[string]interface{}{"text": buildText(n)})
+	return postJSON(ctx, cfg["webhook_url"], map[string]interface{}{"text": buildText(n)}, "")
 }
 
 func (s SlackPlugin) Test(ctx context.Context, cfg map[string]string) error {

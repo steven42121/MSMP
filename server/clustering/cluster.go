@@ -35,6 +35,7 @@ type ClusterState struct {
 	nodes        map[string]*NodeInfo
 	knownNodes   []string
 	initializing bool
+	managedNodes bool
 }
 
 func NewClusterState(cfg *config.Config) *ClusterState {
@@ -43,15 +44,15 @@ func NewClusterState(cfg *config.Config) *ClusterState {
 		nodeID = "node-" + uuid.New().String()[:8]
 	}
 	// 集群内通告地址：优先 advertise_addr，否则回退监听地址。
-	myAddress := cfg.Server.AdvertiseAddr
+	myAddress := trimSlash(cfg.Server.AdvertiseAddr)
 	if myAddress == "" {
-		myAddress = cfg.Server.Addr
+		myAddress = trimSlash(cfg.Server.Addr)
 	}
 	cs := &ClusterState{
 		myAddress:  myAddress,
 		myNodeID:   nodeID,
 		nodes:      make(map[string]*NodeInfo),
-		knownNodes: cfg.Server.Nodes,
+		knownNodes: normalizeNodes(cfg.Server.Nodes),
 	}
 	// 将本机加入节点列表（如果不已经在列表中）
 	if !contains(cs.knownNodes, cs.myAddress) {
@@ -73,7 +74,17 @@ func contains(list []string, target string) bool {
 
 // trimSlash 去除地址尾部斜杠。
 func trimSlash(s string) string {
-	return strings.TrimRight(s, "/")
+	return strings.TrimRight(strings.TrimSpace(s), "/")
+}
+
+func normalizeNodes(nodes []string) []string {
+	normalized := make([]string, 0, len(nodes))
+	for _, node := range nodes {
+		if addr := trimSlash(node); addr != "" && !contains(normalized, addr) {
+			normalized = append(normalized, addr)
+		}
+	}
+	return normalized
 }
 
 // RegisterNode 收到心跳时更新节点状态。
@@ -81,6 +92,11 @@ func (c *ClusterState) RegisterNode(address, nodeID string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	addr := trimSlash(address)
+	// Only configured nodes participate; a removed node's next heartbeat must
+	// not reintroduce it into the election.
+	if addr == "" || !contains(c.knownNodes, addr) {
+		return
+	}
 	now := time.Now()
 	if existing, ok := c.nodes[addr]; ok {
 		existing.Alive = true
@@ -102,10 +118,24 @@ func (c *ClusterState) RegisterNode(address, nodeID string) {
 func (c *ClusterState) RefreshNodes(nodes []string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.knownNodes = append([]string(nil), nodes...)
+	c.knownNodes = normalizeNodes(nodes)
 	if !contains(c.knownNodes, c.myAddress) {
 		c.knownNodes = append(c.knownNodes, c.myAddress)
 	}
+	c.managedNodes = true
+	for addr := range c.nodes {
+		if !contains(c.knownNodes, addr) {
+			delete(c.nodes, addr)
+		}
+	}
+}
+
+// HasManagedNodes reports whether database configuration has replaced the
+// startup list, including a subsequently emptied database list.
+func (c *ClusterState) HasManagedNodes() bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.managedNodes
 }
 
 // KnownNodes 返回当前已知节点列表（含本机）。
@@ -184,6 +214,12 @@ func (c *ClusterState) LeaderAddress() string {
 
 // Mode 返回当前集群模式（standalone 或 cluster）。
 func (c *ClusterState) Mode() string {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.modeLocked()
+}
+
+func (c *ClusterState) modeLocked() string {
 	if len(c.knownNodes) > 1 {
 		return "cluster"
 	}
@@ -193,7 +229,6 @@ func (c *ClusterState) Mode() string {
 // PublishInfo 写入集群状态到 HTTP 响应。
 func (c *ClusterState) PublishInfo(w http.ResponseWriter) {
 	c.mu.RLock()
-	defer c.mu.RUnlock()
 
 	nodeList := make([]map[string]interface{}, 0, len(c.nodes)+1)
 	for addr, node := range c.nodes {
@@ -221,13 +256,15 @@ func (c *ClusterState) PublishInfo(w http.ResponseWriter) {
 		})
 	}
 
+	healthy := c.getSortedHealthyNodes()
 	resp := map[string]interface{}{
-		"mode":    c.Mode(),
+		"mode":    c.modeLocked(),
 		"node_id": c.myNodeID,
 		"address": c.myAddress,
-		"leader":  c.LeaderAddress(),
+		"leader":  healthy[0],
 		"nodes":   nodeList,
 	}
+	c.mu.RUnlock()
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(resp)
 }

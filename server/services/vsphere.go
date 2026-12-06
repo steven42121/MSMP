@@ -37,11 +37,11 @@ type VMInfo struct {
 
 // DatastoreInfo 数据存储信息。
 type DatastoreInfo struct {
-	Name      string `json:"name"`
-	Type      string `json:"type"`
-	Capacity  int64  `json:"capacity"`
-	FreeSpace int64  `json:"free_space"`
-	Accessible bool `json:"accessible"`
+	Name       string `json:"name"`
+	Type       string `json:"type"`
+	Capacity   int64  `json:"capacity"`
+	FreeSpace  int64  `json:"free_space"`
+	Accessible bool   `json:"accessible"`
 }
 
 // parseVSphereAddress 规范化地址为 SDK URL。
@@ -69,7 +69,7 @@ func ConnectVSphere(ctx context.Context, tenantID, hostID uint) (*VSphereManager
 	}
 
 	var binding models.ChannelBinding
-	if err := db.DB.Where("host_id = ? AND tenant_id = ? AND type = ? AND enabled = ?",
+	if err := db.DB.WithContext(ctx).Where("host_id = ? AND tenant_id = ? AND type = ? AND enabled = ?",
 		hostID, tenantID, "vsphere", true).First(&binding).Error; err != nil {
 		return nil, fmt.Errorf("主机未配置 vSphere 渠道")
 	}

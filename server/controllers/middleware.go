@@ -122,7 +122,6 @@ func AuthMiddleware(next http.Handler) http.Handler {
 			"/api/health",
 			"/api/ready",
 			"/api/auth/login",
-			"/api/auth/refresh",
 			"/api/agents/register", // 注册使用一次性 token，需单独验证
 			"/api/cluster/info",
 			"/api/cluster/ping",

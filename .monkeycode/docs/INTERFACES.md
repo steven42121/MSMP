@@ -460,6 +460,7 @@ msmp_agents_total 38
 
 | Method | Path | 说明 |
 |--------|------|------|
+| GET | `/api/probes/types` | 当前可执行探测类型、配置字段和驱动（admin/member） |
 | GET | `/api/probes` | 列出探测任务（admin/member） |
 | POST | `/api/probes` | 创建探测任务 |
 | PUT | `/api/probes/{id}` | 更新探测任务 |
@@ -471,9 +472,30 @@ msmp_agents_total 38
 { "name": "Google DNS", "target": "https://www.google.com", "type": "http", "interval_sec": 60, "timeout_sec": 10 }
 ```
 
-探测类型：`http` / `https` / `tcp` / `ssl`（证书有效期检测）
+`type` 使用类型目录返回的 `probe_type`，`https` 兼容已有 HTTP 探测。插件的配置项放在 `config` 字符串键值对象中。例如 Blackbox 使用 `{"exporter_url":"http://exporter:9115/probe","module":"http_2xx"}`。
+
+`alert_enabled` 默认为 false。开启后，定时任务的两次连续失败触发故障通知，首次恢复时触发恢复通知。执行错误记录为 `error`，不视为一次目标故障。
+
+探测列表返回最近的 `last_status`、`last_latency_ms`、`last_run_at` 和 `last_error`。管理员可在定时任务中设置运行频率。
 
 ---
+
+## 虚拟化备份探测
+
+| Method | Path | 说明 |
+|--------|------|------|
+| GET | `/api/backup-targets` | 当前租户已启用 PVE 或 vSphere 渠道的主机（admin） |
+| GET / POST | `/api/backup-policies` | 列出或创建本租户的备份检查策略（admin） |
+| GET / PUT / DELETE | `/api/backup-policies/{id}` | 读取、更新或删除策略（admin） |
+| POST | `/api/backup-policies/{id}/run` | 按已保存的策略立即检查，返回该次运行记录（admin） |
+| GET | `/api/backup-policies/{id}/history` | 读取最近 30 次检查与报告（admin） |
+| GET | `/api/alerts?source=backup&ack=false` | 筛选未认领、未恢复的备份告警（admin） |
+| GET | `/api/alerts/{id}/deliveries` | 查看该备份告警的异常和恢复通知投递结果（admin） |
+| GET | `/api/hosts/{uuid}/backup-probe?platform=pve&max_age_hours=24` | 读取虚拟机和容器的备份证据（admin） |
+
+平台可取 `pve` 或 `vsphere`。时限为 1 至 8760 小时，默认 24。响应提供 `checked_at`、`source`、`warnings` 和 `items`。每个对象返回 `fresh`、`stale`、`missing` 或 `unknown`，有可识别证据时还提供 `last_backup_at` 与 `evidence`。平台连接或权限错误可能返回 502，超时返回 504。
+
+策略立即检查无需请求体。成功保存运行记录时返回 201，记录的 `status` 为 `success` 或 `error`，分别携带报告或失败原因。`trigger` 区分 `manual` 和 `scheduled`，较早的记录可能没有此字段。运行期间修改备份时限或删除策略会返回 409。手动检查更新策略的历史和健康概览，定时检查负责评估备份告警。
 
 ## 定时任务（Cron）
 
@@ -481,12 +503,21 @@ msmp_agents_total 38
 |--------|------|------|
 | GET | `/api/cron-jobs` | 列出定时任务（admin） |
 | POST | `/api/cron-jobs` | 创建定时任务 |
+| GET | `/api/cron-jobs/{id}` | 查看定时任务 |
 | PUT | `/api/cron-jobs/{id}` | 更新定时任务 |
 | DELETE | `/api/cron-jobs/{id}` | 删除定时任务 |
-| POST | `/api/cron-jobs/{id}/run` | 手动触发一次执行 |
+| POST | `/api/cron-jobs/{id}/run` | 立即执行一次并返回更新后的任务 |
+| GET | `/api/cron-jobs/{id}/logs` | 返回最近 30 条执行记录，最新在前 |
 
-Cron 表达式格式：`秒 分 时 日 月 周`（6 位，秒级精度）
-示例：`0 30 8 * * *` = 每天 08:30:00
+定时任务通过 `target_type` 和 `target_id` 绑定同一租户的可用性探测（`probe`）或备份策略（`backup`）。下面是可用性探测的配置示例。
+
+```json
+{ "name": "首页健康检查", "expression": "CRON_TZ=Asia/Shanghai 0 30 8 * * *", "target_type": "probe", "target_id": 1, "enabled": true }
+```
+
+表达式的六个字段依次为秒、分、时、日、月、周。默认时区为 UTC，示例为北京时间每天 08:30。
+暂停任务可通过手动执行运行一次，手动运行保留原计划。任务返回 `last_status`、`last_error`、`last_run_at` 与 `next_run_at`。探测未通过时，已完成的执行返回 HTTP 200 并记录 `last_status: "failed"`。
+集群在数据库中领取同一次计划。服务恢复后，待执行的过期计划合并执行一次。若节点在领取后崩溃，任务会在租约过期后继续执行下一次计划。
 
 ---
 
@@ -593,7 +624,7 @@ retention:
 
 | Method | Path | 说明 |
 |--------|------|------|
-| GET | `/api/plugins` | 列出全部内置插件元数据（含配置项 schema） |
+| GET | `/api/plugins` | 列出内置集成和已加载的探测清单（含配置项 schema） |
 | GET | `/api/plugins/instances` | 当前租户的通知插件实例列表（敏感项掩码） |
 | POST | `/api/plugins/instances` | 创建通知实例 `{plugin_id, name, config, enabled?}` |
 | PUT | `/api/plugins/instances/{id}` | 更新实例 `{name?, config?, enabled?}` |
