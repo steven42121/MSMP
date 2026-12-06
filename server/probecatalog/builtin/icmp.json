@@ -1,0 +1,8 @@
+{
+  "version": 1,
+  "id": "icmp",
+  "name": "ICMP 连通性",
+  "description": "从 Blackbox Exporter 所在网络发送 ICMP 探测，目标填写主机名或 IP。Exporter 需已配置 icmp 模块。",
+  "driver": "blackbox",
+  "module": "icmp"
+}

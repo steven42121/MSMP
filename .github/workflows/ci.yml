@@ -9,6 +9,18 @@ jobs:
   backend:
     name: Backend (build + test + vet)
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_PASSWORD: msmp_ci_test
+        ports:
+          - 5432/tcp
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
     steps:
       - uses: actions/checkout@v4
 
@@ -28,6 +40,8 @@ jobs:
 
       - name: Test server
         working-directory: server
+        env:
+          MSMP_TEST_POSTGRES_URL: postgres://postgres:msmp_ci_test@127.0.0.1:${{ job.services.postgres.ports[5432] }}/postgres?sslmode=disable
         run: go test ./...
 
       - name: Test agent
@@ -55,7 +69,7 @@ jobs:
         run: docker compose build backend
 
   frontend:
-    name: Frontend (build)
+    name: Frontend (test + build)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -67,6 +81,10 @@ jobs:
       - name: Install dependencies
         working-directory: frontend
         run: npm ci
+
+      - name: Test
+        working-directory: frontend
+        run: npm test
 
       - name: Build
         working-directory: frontend

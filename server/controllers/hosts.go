@@ -35,6 +35,14 @@ func HostsHandler(w http.ResponseWriter, r *http.Request) {
 		// 查询主机列表
 		var hosts []models.Host
 		query := db.DB.Where("tenant_id = ?", tenantID)
+		groupSQL, groupArgs, ok := hostGroupFilter(r)
+		if !ok {
+			cronError(w, http.StatusBadRequest, "主机分组无效")
+			return
+		}
+		if groupSQL != "" {
+			query = query.Where(groupSQL, groupArgs...)
+		}
 
 		// 筛选条件
 		if status := r.URL.Query().Get("status"); status != "" {
@@ -67,14 +75,14 @@ func HostsHandler(w http.ResponseWriter, r *http.Request) {
 
 		uuid := generateToken()
 		host := models.Host{
-			TenantID: tenantID,
-			UUID:     uuid,
-			Hostname: req.Hostname,
-			IP:       req.IP,
-			OS:       req.OS,
+			TenantID:  tenantID,
+			UUID:      uuid,
+			Hostname:  req.Hostname,
+			IP:        req.IP,
+			OS:        req.OS,
 			OSVersion: req.OSVersion,
-			Arch:     req.Arch,
-			Status:   "pending",
+			Arch:      req.Arch,
+			Status:    "pending",
 		}
 		if err := db.DB.Create(&host).Error; err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to create host"})
@@ -138,6 +146,8 @@ func HostDetailHandler(w http.ResponseWriter, r *http.Request) {
 	}
 
 	switch {
+	case subResource == "backup-probe" && len(parts) == 2:
+		BackupProbeHandler(w, r, &host, tenantID)
 	case subResource == "tags" && r.Method == http.MethodGet:
 		var tags []models.HostTag
 		db.DB.Where("host_id = ?", host.ID).Find(&tags)
@@ -172,8 +182,11 @@ func HostDetailHandler(w http.ResponseWriter, r *http.Request) {
 
 	case subResource == "events" && r.Method == http.MethodGet:
 		var events []models.HostEvent
-		db.DB.Where("host_id = ?", host.ID).
-			Order("created_at DESC").Limit(100).Find(&events)
+		query := db.DB.Where("host_id = ? AND tenant_id = ?", host.ID, tenantID)
+		if getRole(r) != "admin" {
+			query = query.Where("type <> ?", "backup")
+		}
+		query.Order("created_at DESC").Limit(100).Find(&events)
 		writeJSON(w, http.StatusOK, events)
 
 	case subResource == "assets" && subAction == "" && r.Method == http.MethodGet:

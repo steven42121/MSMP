@@ -1,9 +1,14 @@
 package plugins
 
 import (
+	"context"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 )
 
@@ -25,15 +30,23 @@ func TestDingTalkSign(t *testing.T) {
 // TestFeishuSign 验证飞书 HmacSHA256 签名。
 func TestFeishuSign(t *testing.T) {
 	secret := "my-secret"
-	ts := "1694567890"
-	input := ts + "\n" + secret
-	want := hmacSHA256B64(secret, input)
-
-	mac := hmac.New(sha256.New, []byte(secret))
-	mac.Write([]byte(input))
-	got := base64.StdEncoding.EncodeToString(mac.Sum(nil))
-	if got != want {
-		t.Fatalf("feishu sign mismatch: got %q want %q", got, want)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var msg struct {
+			Timestamp string
+			Sign      string
+		}
+		if err := json.NewDecoder(r.Body).Decode(&msg); err != nil {
+			t.Error(err)
+		}
+		mac := hmac.New(sha256.New, []byte(msg.Timestamp+"\n"+secret))
+		if msg.Sign != base64.StdEncoding.EncodeToString(mac.Sum(nil)) {
+			t.Error("incorrect Feishu signature")
+		}
+		_, _ = w.Write([]byte(`{"code":0}`))
+	}))
+	defer server.Close()
+	if err := (FeishuPlugin{}).Test(context.Background(), map[string]string{"webhook_url": server.URL, "secret": secret}); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -97,4 +110,31 @@ func contains(s, sub string) bool {
 		}
 	}
 	return false
+}
+func TestDeliveryAcknowledgement(t *testing.T) {
+	for _, tc := range []struct {
+		provider, reply string
+		status          int
+		success         bool
+	}{
+		{"", "", 204, true}, {"", "private-body", 403, false},
+		{"钉钉", `{"errcode":310000,"errmsg":"private-body"}`, 200, false},
+		{"企业微信", `{"errcode":0}`, 200, true}, {"飞书", `{"StatusCode":0}`, 200, true},
+		{"飞书", `{"code":1999,"msg":"private-body"}`, 200, false}, {"钉钉", "{}", 200, false},
+	} {
+		t.Run(tc.provider+tc.reply, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(tc.status)
+				_, _ = w.Write([]byte(tc.reply))
+			}))
+			defer server.Close()
+			err := postJSON(context.Background(), server.URL+"/private-path", struct{}{}, tc.provider)
+			if (err == nil) != tc.success {
+				t.Fatalf("unexpected delivery outcome: %v", err)
+			}
+			if err != nil && strings.Contains(err.Error(), "private-") {
+				t.Fatalf("sensitive delivery error: %v", err)
+			}
+		})
+	}
 }

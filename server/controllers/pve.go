@@ -2,6 +2,7 @@
 package controllers
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"strconv"
@@ -30,13 +31,13 @@ func requirePVEAdmin(w http.ResponseWriter, r *http.Request, hostID, tenantID ui
 }
 
 // connectPVE 解密渠道凭据并建立 PVE 客户端。
-func connectPVE(r *http.Request, tenantID, hostID uint) (*services.PVEClient, *models.ChannelBinding, error) {
+func connectPVE(ctx context.Context, tenantID, hostID uint) (*services.PVEClient, *models.ChannelBinding, error) {
 	if services.GlobalCredSvc == nil {
 		return nil, nil, httpError("凭证服务未初始化")
 	}
 
 	var binding models.ChannelBinding
-	if err := db.DB.Where("host_id = ? AND tenant_id = ? AND type = ? AND enabled = ?",
+	if err := db.DB.WithContext(ctx).Where("host_id = ? AND tenant_id = ? AND type = ? AND enabled = ?",
 		hostID, tenantID, "pve", true).First(&binding).Error; err != nil {
 		return nil, nil, httpError("主机未配置 Proxmox VE 渠道")
 	}
@@ -47,7 +48,7 @@ func connectPVE(r *http.Request, tenantID, hostID uint) (*services.PVEClient, *m
 	}
 
 	username, password := collectors.ParsePVECredential(secret)
-	client, err := services.NewPVEClient(r.Context(), binding.Address, username, password)
+	client, err := services.NewPVEClient(ctx, binding.Address, username, password)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -65,7 +66,7 @@ func pveClient(w http.ResponseWriter, r *http.Request, host *models.Host, tenant
 	if !requirePVEAdmin(w, r, host.ID, tenantID) {
 		return nil, false
 	}
-	client, _, err := connectPVE(r, tenantID, host.ID)
+	client, _, err := connectPVE(r.Context(), tenantID, host.ID)
 	if err != nil {
 		writeUpstreamErr(w, err)
 		return nil, false
@@ -100,10 +101,10 @@ func PVEGuestsHandler(w http.ResponseWriter, r *http.Request, host *models.Host,
 func PVEGuestPowerHandler(w http.ResponseWriter, r *http.Request, host *models.Host, tenantID, userID uint) {
 
 	var req struct {
-		Node   string `json:"node"`
-		VMID   int    `json:"vmid"`
+		Node      string `json:"node"`
+		VMID      int    `json:"vmid"`
 		GuestType string `json:"vmtype"`
-		Action string `json:"action"`
+		Action    string `json:"action"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "请求体解析失败"})
@@ -337,11 +338,11 @@ func PVEGuestDetailHandler(w http.ResponseWriter, r *http.Request, host *models.
 	runtime, _ := client.GetGuestRuntime(r.Context(), node, guestType, vmid)
 
 	writeJSON(w, http.StatusOK, map[string]interface{}{
-		"node":      node,
-		"vmtype":    guestType,
-		"vmid":      vmid,
-		"config":    cfg,
-		"runtime":   runtime,
+		"node":    node,
+		"vmtype":  guestType,
+		"vmid":    vmid,
+		"config":  cfg,
+		"runtime": runtime,
 	})
 }
 

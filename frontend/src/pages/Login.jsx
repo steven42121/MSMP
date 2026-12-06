@@ -1,9 +1,10 @@
 import React, { useState, useEffect } from 'react';
-import { Form, Input, Button, Card, Typography } from 'antd';
+import { Alert, Form, Input, Button, Card, Typography } from 'antd';
 import { UserOutlined, LockOutlined, DesktopOutlined } from '@ant-design/icons';
-import { useNavigate } from 'react-router-dom';
+import { useLocation, useNavigate } from 'react-router-dom';
 import client from '../api/client';
 import { useAuthStore } from '../store/auth';
+import { loginErrorMessage, loginReturnTo } from '../utils/login';
 
 const { Title, Text } = Typography;
 
@@ -32,6 +33,8 @@ function BGOrbs() {
 
 export default function Login() {
   const [loading, setLoading] = useState(false);
+  const [error, setError] = useState('');
+  const location = useLocation();
   const navigate = useNavigate();
   const setAuth = useAuthStore((s) => s.setAuth);
 
@@ -41,6 +44,7 @@ export default function Login() {
   }, []);
 
   const onFinish = async (values) => {
+    setError('');
     setLoading(true);
     try {
       const resp = await client.post()('/auth/login', {
@@ -52,9 +56,9 @@ export default function Login() {
         user: resp.user,
         tenant: { id: resp.user.tenant_id },
       });
-      navigate('/dashboard', { replace: true });
+      navigate(loginReturnTo(location.state?.from), { replace: true });
     } catch (err) {
-      // handled by interceptor
+      setError(loginErrorMessage(err));
     } finally {
       setLoading(false);
     }
@@ -99,6 +103,7 @@ export default function Login() {
           borderRadius: 20,
         }}>
           <Form name="login" onFinish={onFinish} size="large" layout="vertical">
+            {error && <Alert type="error" showIcon message={error} style={{ marginBottom: 18 }} />}
             <Form.Item
               name="username"
               rules={[{ required: true, message: '请输入用户名' }]}
@@ -107,6 +112,8 @@ export default function Login() {
               <Input
                 prefix={<UserOutlined style={{ color: 'rgba(255,255,255,0.4)' }} />}
                 placeholder="用户名"
+                aria-label="用户名"
+                autoComplete="username"
                 style={{
                   background: 'rgba(255,255,255,0.08)',
                   border: '1px solid rgba(255,255,255,0.15)',
@@ -124,6 +131,8 @@ export default function Login() {
               <Input.Password
                 prefix={<LockOutlined style={{ color: 'rgba(255,255,255,0.4)' }} />}
                 placeholder="密码"
+                aria-label="密码"
+                autoComplete="current-password"
                 style={{
                   background: 'rgba(255,255,255,0.08)',
                   border: '1px solid rgba(255,255,255,0.15)',

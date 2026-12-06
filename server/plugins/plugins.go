@@ -1,10 +1,11 @@
 // Package plugins 提供 MSMP 通用插件框架。
-// 插件采用内置注册编译方式：定义统一元数据与分类型接口，编译进主程序，
-// 保证跨平台分发稳定，后续可平滑升级为动态加载。
+// 通知和探测使用分类型的运行接口。探测目录也可由声明式清单扩展。
 package plugins
 
 import (
 	"context"
+	"fmt"
+	"strings"
 	"sync"
 )
 
@@ -28,11 +29,14 @@ type ConfigField struct {
 
 // PluginMeta 是插件的静态元数据。
 type PluginMeta struct {
-	ID           string        `json:"id"`
-	Type         PluginType    `json:"type"`
-	Name         string        `json:"name"`
-	Description  string        `json:"description"`
-	ConfigFields []ConfigField `json:"config_fields"`
+	ID                   string        `json:"id"`
+	Type                 PluginType    `json:"type"`
+	Name                 string        `json:"name"`
+	Description          string        `json:"description"`
+	ConfigFields         []ConfigField `json:"config_fields"`
+	Driver               string        `json:"driver,omitempty"`
+	ProbeType            string        `json:"probe_type,omitempty"`
+	SupportsExpectedCode bool          `json:"supports_expected_code,omitempty"`
 }
 
 // Notification 是发送给通知插件的一条事件消息。
@@ -56,11 +60,12 @@ type NotifierPlugin interface {
 type Registry struct {
 	mu        sync.RWMutex
 	notifiers map[string]NotifierPlugin
+	probes    map[string]ProbePlugin
 	metas     []PluginMeta
 }
 
 func NewRegistry() *Registry {
-	return &Registry{notifiers: map[string]NotifierPlugin{}}
+	return &Registry{notifiers: map[string]NotifierPlugin{}, probes: map[string]ProbePlugin{}}
 }
 
 // RegisterNotifier 登记一个通知插件，并收录其元数据。
@@ -71,7 +76,7 @@ func (r *Registry) RegisterNotifier(p NotifierPlugin) {
 	r.metas = append(r.metas, p.Meta())
 }
 
-// RegisterMeta 登记一个仅用于展示的插件元数据（如 collector/probe）。
+// RegisterMeta 登记一个仅用于展示的插件元数据（如 collector）。
 func (r *Registry) RegisterMeta(m PluginMeta) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -105,4 +110,84 @@ func (r *Registry) Meta(id string) (PluginMeta, bool) {
 		}
 	}
 	return PluginMeta{}, false
+}
+
+// ProbePlugin binds the configuration exposed in the catalogue to the code that runs it.
+// A nil Run error represents a completed check (including an unavailable target).
+type ProbePlugin struct {
+	Metadata        PluginMeta
+	NormalizeTarget func(target string, config map[string]string) (string, error)
+	Run             func(context.Context, ProbeRequest) (ProbeResult, error)
+}
+
+type ProbeRequest struct {
+	Target       string
+	Config       map[string]string
+	TimeoutSec   int
+	ExpectedCode int
+}
+
+type ProbeResult struct {
+	Up      bool   `json:"up"`
+	Latency int64  `json:"latency_ms"`
+	Error   string `json:"error,omitempty"`
+	Code    int    `json:"code,omitempty"`
+	Issues  int    `json:"issues,omitempty"` // SSL: days until expiry
+}
+
+func (p ProbePlugin) Prepare(target string, input map[string]string) (string, map[string]string, error) {
+	config := make(map[string]string, len(p.Metadata.ConfigFields))
+	for _, f := range p.Metadata.ConfigFields {
+		v, supplied := input[f.Key]
+		if !supplied {
+			v = f.Default
+		}
+		v = strings.TrimSpace(v)
+		if f.Required && v == "" {
+			return "", nil, fmt.Errorf("请填写%s", f.Label)
+		}
+		config[f.Key] = v
+	}
+	for k := range input {
+		if _, ok := config[k]; !ok {
+			return "", nil, fmt.Errorf("插件不支持配置项 %q", k)
+		}
+	}
+	normalized, err := p.NormalizeTarget(target, config)
+	return normalized, config, err
+}
+
+// RegisterProbe rejects ambiguous IDs and aliases before adding anything to the catalogue.
+func (r *Registry) RegisterProbe(p ProbePlugin, aliases ...string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	m := p.Metadata
+	if m.Type != PluginTypeProbe || m.ID == "" || p.NormalizeTarget == nil || p.Run == nil {
+		return fmt.Errorf("invalid probe plugin %q", m.ID)
+	}
+	for _, existing := range r.metas {
+		if existing.ID == m.ID {
+			return fmt.Errorf("duplicate plugin ID %q", m.ID)
+		}
+	}
+	keys := append([]string{m.ProbeType}, aliases...)
+	seen := map[string]bool{}
+	for _, k := range keys {
+		if _, exists := r.probes[k]; exists || seen[k] || k == "" || len(k) > 16 {
+			return fmt.Errorf("invalid or duplicate probe type %q", k)
+		}
+		seen[k] = true
+	}
+	for _, k := range keys {
+		r.probes[k] = p
+	}
+	r.metas = append(r.metas, m)
+	return nil
+}
+
+func (r *Registry) GetProbe(key string) (ProbePlugin, bool) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	p, ok := r.probes[key]
+	return p, ok
 }

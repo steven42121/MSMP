@@ -1,0 +1,9 @@
+{
+  "version": 1,
+  "id": "redis-up",
+  "name": "Redis 可用性",
+  "description": "填写 redis_exporter 的 /metrics 地址，检查 redis_up 是否为 1。",
+  "driver": "prometheus_metric",
+  "metric": "redis_up",
+  "equals": 1
+}

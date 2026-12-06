@@ -13,13 +13,14 @@ import (
 	"MSMP/server/db"
 	"MSMP/server/models"
 	"MSMP/server/plugins"
+	"MSMP/server/services"
 )
 
 const maskedSecret = "******"
 
 var pluginReg = plugins.NewRegistry()
 
-// initPlugins 登记内置插件：通知插件 + 采集/探测元数据。
+// initPlugins 登记通知与探测插件、采集目录及外部探测清单。
 func initPlugins() {
 	pluginReg.RegisterNotifier(plugins.WebhookPlugin{})
 	pluginReg.RegisterNotifier(plugins.DingTalkPlugin{})
@@ -48,19 +49,8 @@ func initPlugins() {
 		})
 	}
 
-	probesMeta := []struct{ id, name, desc string }{
-		{"probe-http", "HTTP 探测", "HTTP/HTTPS 可用性探测"},
-		{"probe-tcp", "TCP 探测", "TCP 端口连通性探测"},
-		{"probe-ssl", "SSL 证书探测", "SSL 证书有效期探测"},
-	}
-	for _, p := range probesMeta {
-		pluginReg.RegisterMeta(plugins.PluginMeta{
-			ID: p.id, Type: plugins.PluginTypeProbe, Name: p.name, Description: p.desc,
-			ConfigFields: []plugins.ConfigField{
-				{Key: "target", Label: "目标", Type: "string", Required: true},
-			},
-		})
-	}
+	services.RegisterProbePlugins(pluginReg)
+	loadProbeCatalog(pluginReg)
 }
 
 func init() {
@@ -152,6 +142,10 @@ func instanceView(inst models.PluginInstance, meta plugins.PluginMeta) map[strin
 
 // PluginsHandler GET /api/plugins
 func PluginsHandler(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
 	writeJSON(w, http.StatusOK, pluginReg.List())
 }
 
@@ -162,7 +156,10 @@ func PluginInstancesHandler(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
 		var instances []models.PluginInstance
-		db.DB.Where("tenant_id = ?", tenantID).Order("created_at DESC").Find(&instances)
+		if err := db.DB.Where("tenant_id = ?", tenantID).Order("created_at DESC").Find(&instances).Error; err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "无法读取通知渠道"})
+			return
+		}
 		views := make([]map[string]interface{}, 0, len(instances))
 		for _, inst := range instances {
 			meta, _ := pluginReg.Meta(inst.PluginID)
@@ -313,6 +310,10 @@ func mergeConfig(meta plugins.PluginMeta, originalRaw string, newCfg map[string]
 
 // PluginInstanceTestHandler POST /api/plugins/instances/{id}/test
 func PluginInstanceTestHandler(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
 	tenantID := getTenantID(r)
 	idStr := strings.TrimPrefix(r.URL.Path, "/api/plugins/instances/")
 	idStr = strings.TrimSuffix(idStr, "/test")
@@ -353,24 +354,26 @@ func DispatchNotifiers(tenantID uint, n plugins.Notification) bool {
 
 	sent := false
 	for _, inst := range instances {
-		p, ok := pluginReg.GetNotifier(inst.PluginID)
-		if !ok {
-			continue
-		}
-		meta, _ := pluginReg.Meta(inst.PluginID)
-		cfg, err := decryptPluginConfig(meta, inst.Config)
-		if err != nil {
-			log.Printf("notify plugin %s decrypt failed: %v", inst.PluginID, err)
-			continue
-		}
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		if err := p.Send(ctx, cfg, n); err != nil {
-			cancel()
-			log.Printf("notify plugin %s failed: %v", inst.PluginID, err)
+		err := sendNotifierInstance(ctx, inst, n)
+		cancel()
+		if err != nil {
+			log.Printf("notify plugin %s failed", inst.PluginID)
 			continue
 		}
-		cancel()
 		sent = true
 	}
 	return sent
+}
+
+func sendNotifierInstance(ctx context.Context, inst models.PluginInstance, n plugins.Notification) error {
+	p, ok := pluginReg.GetNotifier(inst.PluginID)
+	if !ok {
+		return fmt.Errorf("unknown notification plugin %s", inst.PluginID)
+	}
+	cfg, err := decryptPluginConfig(p.Meta(), inst.Config)
+	if err != nil {
+		return err
+	}
+	return p.Send(ctx, cfg, n)
 }

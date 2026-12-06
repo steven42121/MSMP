@@ -31,6 +31,7 @@ type User struct {
 type Host struct {
 	ID            uint           `gorm:"primaryKey" json:"id"`
 	TenantID      uint           `gorm:"index;not null" json:"tenant_id"`
+	GroupID       *uint          `gorm:"index" json:"group_id"`
 	UUID          string         `gorm:"size:64;uniqueIndex;not null" json:"uuid"`
 	Hostname      string         `gorm:"size:128;index" json:"hostname"`
 	OS            string         `gorm:"size:32;index" json:"os"`
@@ -49,6 +50,12 @@ type Host struct {
 	CreatedAt     time.Time      `json:"created_at"`
 	UpdatedAt     time.Time      `json:"updated_at"`
 	DeletedAt     gorm.DeletedAt `gorm:"index" json:"-"`
+}
+
+type HostGroup struct {
+	ID       uint   `gorm:"primaryKey" json:"id"`
+	TenantID uint   `gorm:"not null;uniqueIndex:idx_host_group_name" json:"-"`
+	Name     string `gorm:"size:80;not null;uniqueIndex:idx_host_group_name" json:"name"`
 }
 
 type HostTag struct {
@@ -130,6 +137,12 @@ type HostEvent struct {
 	Acknowledged bool       `gorm:"default:false" json:"acknowledged"`
 	SilencedUntil *time.Time `json:"silenced_until"`
 	CreatedAt    time.Time  `gorm:"index" json:"created_at"`
+	AcknowledgedBy *uint      `json:"acknowledged_by,omitempty"`
+	AcknowledgedAt *time.Time `json:"acknowledged_at,omitempty"`
+	BackupPolicyID *uint      `gorm:"index:idx_backup_policy_event" json:"backup_policy_id,omitempty"`
+	BackupVersion  uint       `gorm:"index:idx_backup_policy_event" json:"-"`
+	BackupGuests   string     `gorm:"type:text" json:"-"`
+	ResolvedAt     *time.Time `json:"resolved_at,omitempty"`
 }
 
 type AlertRule struct {
@@ -258,35 +271,51 @@ type AlertEscalation struct {
 
 // AvailProbe 可用性探测任务。
 type AvailProbe struct {
-	ID           uint      `gorm:"primaryKey" json:"id"`
-	TenantID     uint      `gorm:"index;not null" json:"tenant_id"`
-	Name         string    `gorm:"size:128" json:"name"`
-	Target       string    `gorm:"size:256" json:"target"`        // URL / IP:port / hostname
-	Type         string    `gorm:"size:16;not null" json:"type"`  // http | tcp | icmp | ssl
-	IntervalSec  int       `gorm:"default:60" json:"interval_sec"`
-	TimeoutSec   int       `gorm:"default:10" json:"timeout_sec"`
-	ExpectedCode int       `gorm:"default:0" json:"expected_code"`  // HTTP: expected status code, 0=any
-	Enabled      bool      `gorm:"default:true" json:"enabled"`
-	LastStatus   string    `gorm:"size:16" json:"last_status"`      // up | down | error
-	LastLatency  int64     `gorm:"default:0" json:"last_latency_ms"`
-	CreatedAt    time.Time `json:"created_at"`
-	UpdatedAt    time.Time `json:"updated_at"`
+	ID              uint        `gorm:"primaryKey" json:"id"`
+	TenantID        uint        `gorm:"index;not null" json:"tenant_id"`
+	Name            string      `gorm:"size:128" json:"name"`
+	Target          string      `gorm:"size:256" json:"target"`       // URL / IP:port / hostname
+	Type            string      `gorm:"size:16;not null" json:"type"` // registered probe type or legacy alias
+	Config          ProbeConfig `gorm:"type:text" json:"config,omitempty"`
+	IntervalSec     int         `gorm:"default:60" json:"interval_sec"`
+	TimeoutSec      int         `gorm:"default:10" json:"timeout_sec"`
+	ExpectedCode    int         `gorm:"default:0" json:"expected_code"` // HTTP: expected status code, 0=any
+	Enabled         bool        `json:"enabled"`
+	AlertEnabled    bool        `gorm:"not null;default:false" json:"alert_enabled"`
+	AlertFailures   int         `gorm:"not null;default:0" json:"-"`
+	AlertDownSince  *time.Time  `json:"-"`
+	AlertObservedAt *time.Time  `json:"-"`
+	AlertChangedAt  *time.Time  `json:"-"`
+	LastStatus      string      `gorm:"size:16" json:"last_status"` // up | down | error
+	LastLatency     int64       `gorm:"default:0" json:"last_latency_ms"`
+	LastRunAt       *time.Time  `json:"last_run_at"`
+	LastError       string      `gorm:"type:text" json:"last_error"`
+	CreatedAt       time.Time   `json:"created_at"`
+	UpdatedAt       time.Time   `json:"updated_at"`
 }
 
 // CronJob Cron 定时任务。
 type CronJob struct {
-	ID          uint      `gorm:"primaryKey" json:"id"`
-	TenantID    uint      `gorm:"index;not null" json:"tenant_id"`
-	Name        string    `gorm:"size:128;not null" json:"name"`
-	Expression  string    `gorm:"size:64;not null" json:"expression"` // cron expression: min hour dom mon dow
-	Description string    `gorm:"type:text" json:"description"`
-	TargetType  string    `gorm:"size:32;not null" json:"target_type"` // host | url | task
-	TargetID    uint      `gorm:"default:0" json:"target_id"`
-	Enabled     bool      `gorm:"default:true" json:"enabled"`
-	LastRunAt   *time.Time `json:"last_run_at"`
-	NextRunAt   *time.Time `json:"next_run_at"`
-	CreatedAt   time.Time `json:"created_at"`
-	UpdatedAt   time.Time `json:"updated_at"`
+	ID                  uint       `gorm:"primaryKey" json:"id"`
+	TenantID            uint       `gorm:"index;not null" json:"tenant_id"`
+	Name                string     `gorm:"size:128;not null" json:"name"`
+	Expression          string     `gorm:"size:64;not null" json:"expression"` // sec min hour day month weekday
+	Description         string     `gorm:"type:text" json:"description"`
+	TargetType          string     `gorm:"size:32;not null;index:idx_cron_due,priority:1" json:"target_type"`
+	TargetID            uint       `gorm:"default:0" json:"target_id"`
+	Enabled             bool       `gorm:"index:idx_cron_due,priority:2" json:"enabled"`
+	LastRunAt           *time.Time `json:"last_run_at"`
+	LastStatus          string     `gorm:"size:16" json:"last_status"`
+	LastError           string     `gorm:"type:text" json:"last_error"`
+	NextRunAt           *time.Time `gorm:"index:idx_cron_due,priority:3" json:"next_run_at"`
+	RunToken            string     `gorm:"size:36;not null;default:''" json:"-"`
+	RunUntil            *time.Time `json:"-"`
+	ScheduledDueAt      *time.Time `json:"-"`
+	ScheduledLeaseUntil *time.Time `json:"-"`
+	ScheduledStatus     string     `gorm:"size:16" json:"-"`
+	ScheduledError      string     `gorm:"type:text" json:"-"`
+	CreatedAt           time.Time  `json:"created_at"`
+	UpdatedAt           time.Time  `json:"updated_at"`
 }
 
 // CronLog Cron 任务执行日志。
@@ -348,7 +377,7 @@ type PluginInstance struct {
 	Type      string         `gorm:"size:16;not null;default:'notifier'" json:"type"`
 	Name      string         `gorm:"size:128" json:"name"`
 	Config    string         `gorm:"type:text" json:"-"` // JSON，敏感字段加密存储
-	Enabled   bool           `gorm:"default:true" json:"enabled"`
+	Enabled   bool           `json:"enabled"`
 	CreatedAt time.Time      `json:"created_at"`
 	UpdatedAt time.Time      `json:"updated_at"`
 	DeletedAt gorm.DeletedAt `gorm:"index" json:"-"`
